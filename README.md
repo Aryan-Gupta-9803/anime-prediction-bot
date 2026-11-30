@@ -52,6 +52,8 @@ setup checklist (including backup status), the lifecycle, a command list and how
 | `/restore [file]` | host | Replace all data from the newest backup, or from a file you attach (asks to confirm) |
 | `/export` | host | Get everything as an Excel file (private to you) |
 | `/reset` | host | Back up, then clear the season for a new one (asks to confirm) |
+| `/santa-help` `/santa-status` | anyone | Secret Santa: the guide, and your own progress (private) |
+| `/santa-start announcements forum` `/santa-admin` `/santa-remove member` | owner | Secret Santa (below) |
 
 "Host" means anyone with the Manage Server permission or the role named by `ADMIN_ROLE_NAME` (default `Event Host`).
 
@@ -154,6 +156,77 @@ scores until you re-run `/end-week week:<id>` for them; weeks scored from then o
 Not built: the joker weeks and the unused "RESERVED" upper/lower-half idea from the original workbook. The awards
 ballot was removed (git history has it, up to commit `fc01656`); its database tables stay so old backups restore.
 
+## Secret Santa
+
+A second event in the same bot. Members sign up under a secret codename on one pinned hub message, get matched with
+someone else's codename and wishlist, send three to five anime (best first) and guess who the codename is. The picks then
+appear in a forum thread for each receiver, where they share how the watching goes. Santas stay anonymous until the
+reveal.
+
+**For everyone** (answers are private): `/santa-help` explains the event, and `/santa-status` shows your own sign-up,
+who you're gifting, your picks and guess, and your thread. Before the reveal it never says who your Santa is, or whether
+they have sent anything that isn't in your thread yet.
+
+**Only the bot's owner** (the account that owns its Discord application) can run the other commands and the panel. The Event Host role
+and Manage Server don't grant them. The owner organises and isn't meant to play.
+
+**Starting:** `/santa-start announcements:#channel forum:#forum` posts and pins the hub in the announcements channel.
+Joining messages and notices go there too, and watch threads go in the forum. Nothing else can happen until you've run
+it.
+
+**Command center:** `/santa-admin` shows a private panel with the status and a button for everything: Shuffle, Post Now,
+Set Time, Cancel Time, Remind, Check DMs, Reveal, Reset, and a menu to remove someone before the shuffle. It asks before
+anything that can't be undone, only offers what the current stage allows, and hides its buttons while it works.
+
+| Step | Owner does | Members do |
+|---|---|---|
+| 1. Sign-ups | `/santa-start` | **Register**: codename, likes, dislikes (editable until the shuffle) |
+| 2. Matching | **Shuffle** (3 or more people) | **View My Match**, then **Submit Gift**: 3 to 5 anime, a note, a guess |
+| 3. Watching | **Post Now** or **Set Time** | **Accept** or **Already Seen It** in their own thread, and **Guess My Santa** |
+| 4. Reveal | **Reveal** | See every match, pick and guess |
+
+**Testing first:** start with a test channel and a test forum, rehearse with three people, press Reset, then run
+`/santa-start` again with the real ones. **Reset** sends you a backup, erases the sign-ups, closes the hub and forgets
+the channels; old threads stay, with dead buttons, so delete them yourself. Running `/santa-start` with different
+channels while people are signed up moves the event and keeps them, after asking. Once threads are open the forum can't
+change (unless it was deleted; threads already posted there aren't re-made).
+
+**Setting up the channels:** the bot needs View Channel, Send Messages and Embed Links in the announcements channel
+(Pin Messages to pin the hub). In the Forum channel it needs View Channel, Send Messages (this creates posts), Send
+Messages in Threads and Embed Links. Turn off "require tags" there: the bot adds none, so `/santa-start` refuses a
+forum that requires them.
+
+**Direct messages:** the bot messages a member when they sign up (and tells them at once if their DMs are closed), sends
+each Santa their match after the shuffle, tells them when their picks go up, and again if all of them have been seen.
+**Remind** messages the Santas who owe picks. **Check DMs** retries everyone it hasn't reached. A bot can only DM someone
+who allows direct messages from server members; the panel lists who doesn't, and nothing else stops working for them.
+
+**Nothing is posted in the forum by itself.** Press **Post Now**, or **Set Time** and type a time in India time
+(`20:00` for the next 20:00, or `24-12 20:00` as day-month). One time can be set at once; a new one replaces it, and
+**Cancel Time** or posting now clears it. The hub shows the set time. A time that passed while the bot was off is posted
+at the next start.
+
+- Each run posts everything waiting: one thread per receiver, named `Name (Codename)`, in order of name. If some Santas
+  haven't sent picks, the owner sees who and confirms. Late picks go out on the next run.
+- The first run pings every participant in the announcements channel. Each receiver is also mentioned in their thread.
+- **Guesses:** a Santa picks a member from a list. It can change until the threads open, then it is locked; a Santa who
+  sends picks after that gets no guess. Receivers can change theirs until the reveal. Only the receiver can use the
+  buttons in a thread.
+- **Seen them all:** the thread says so, the Santa gets a DM, and their new picks go out on the next run.
+- **Reveal:** the full list with right and wrong guesses goes to the announcements channel, and each thread is told its
+  Santa. If it stops partway, the panel says how much is already visible; revealing again posts the whole list.
+- **Someone left the server** before the shuffle: `/santa-remove`, then type their name and choose the suggestion. The
+  bot doesn't notice leavers by itself.
+
+- **Anonymity:** reading a thread is invisible, but commenting, reacting or following it shows your name, so Santas who
+  want to stay hidden should only read. Whoever has the server's files or the backup DMs can read every match.
+- **Data and backups:** Secret Santa lives in its own file, `data/santa.db`. `/backup`, `/restore`, `/export` and
+  `/reset` don't include it, because backup-channel readers would see the matches. Instead the bot **DMs the file to the
+  owner** after the shuffle, each posting and the reveal, on shutdown, and at most hourly after other changes. It does
+  not restore by itself: stop the bot, upload the newest file as `data/santa.db`, start it again.
+- **If it can't start** (a damaged file, say), the console says so and the prediction game runs without it.
+- **Limits:** one event at a time. After the shuffle nobody can be added or removed.
+
 ## Backups
 
 - **What:** a consistent copy of the whole database, posted as a file (`prediction-backup-YYYYMMDD-HHMMSS.db`) to the
@@ -203,7 +276,7 @@ python bot.py
 ```
 `.env` needs `DISCORD_TOKEN`, `GUILD_ID` (the bot only works in that one server) and `BACKUP_CHANNEL_ID`.
 `DATA_DIR` (default `./data`) is where the database file lives; `BACKUP_EVERY_DAYS` (default 7) sets the weekly safety net. The bot logs what it did at startup, e.g.
-`Fresh install with no backups yet: starting empty` or `Synced 23 slash commands to the server`.
+`Fresh install with no backups yet: starting empty` or `Synced 28 slash commands to the server`.
 
 ### 3. First-run checklist (in a test server or channel)
 1. `/setup`, then `/help-admin`: everything under Setup status should read `[ok]` except the anime list.

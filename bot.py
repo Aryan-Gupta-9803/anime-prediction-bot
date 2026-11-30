@@ -73,6 +73,10 @@ class PredictionBot(commands.Bot):
 
         for extension in EXTENSIONS:
             await self.load_extension(extension)
+        try:      # Secret Santa has its own database: if it can't start, the prediction game still must
+            await self.load_extension("cogs.santa")
+        except commands.ExtensionError:
+            log.exception("Secret Santa is switched off until this is fixed; everything else is running")
 
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
@@ -104,6 +108,11 @@ class PredictionBot(commands.Bot):
                 await asyncio.wait_for(backup.post_backup(self, "shutdown"), timeout=15)
         except Exception as e:
             log.warning("Final backup skipped: %s", e)
+        try:
+            if (santa := self.get_cog("Santa")) is not None:
+                await santa.final_backup()
+        except Exception as e:
+            log.warning("Final Secret Santa backup skipped: %s", e)
         await super().close()
         storage.close_db()
 
