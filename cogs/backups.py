@@ -126,7 +126,7 @@ class Backups(commands.Cog):
         await interaction.edit_original_response(
             content=(
                 f"Restored from {source}. What was there before is saved in [this backup]({safety.jump_url}). "
-                "Run `/help-admin` to check everything looks right."
+                "Run `/help-admin` to check everything looks right, then `/backup` to make this the newest backup."
             )
         )
 

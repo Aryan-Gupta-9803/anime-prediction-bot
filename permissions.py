@@ -8,10 +8,6 @@ class NotAdmin(app_commands.CheckFailure):
     pass
 
 
-class WrongServer(app_commands.CheckFailure):
-    pass
-
-
 def has_admin_rights(user) -> bool:
     perms = getattr(user, "guild_permissions", None)
     if perms and perms.manage_guild:

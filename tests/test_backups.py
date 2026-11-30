@@ -51,7 +51,7 @@ def test_scoring_a_week_posts_a_backup_and_the_schedule_is_weekly(env):
     async def scenario():
         await env.play_week()                                    # /end-week posts a backup of the scored week
         messages = backup_messages(env)
-        assert len(messages) == 1 and "week-1 scored" in messages[0].content
+        assert len(messages) == 1 and "Week 1 scored" in messages[0].content
         attachment = messages[0].attachments[0]
         assert re.fullmatch(r"prediction-backup-\d{8}-\d{6}\.db", attachment.filename)
         info = storage.inspect_snapshot(await attachment.read())
@@ -282,18 +282,22 @@ def test_first_ever_start_with_no_backups_begins_empty(env, tmp_path):
 
 
 @pytest.mark.parametrize("break_channel", ["missing", "history"])
-def test_fresh_start_refuses_to_run_blind_and_leaves_no_empty_database(env, tmp_path, break_channel):
+def test_fresh_start_refuses_to_run_blind_and_restores_once_the_channel_works(env, tmp_path, break_channel):
     async def scenario():
         await env.play_week()
         await env.backups.save_if_due()
         if break_channel == "missing":
-            env.client.channels.pop(BACKUP_CHANNEL)
+            channel = env.client.channels.pop(BACKUP_CHANNEL)
         else:
             env.backups_channel.forbid_history = True
         path = str(tmp_path / "prediction.db")
         with pytest.raises(backup.BackupError, match="fresh install"):
             await backup.prepare_storage(env.client, path)
-        assert not os.path.exists(path), "an empty file would make the next start skip the restore"
+        if break_channel == "missing":
+            env.client.add_channel(channel)
+        else:
+            env.backups_channel.forbid_history = False
+        assert await backup.prepare_storage(env.client, path) == "restored", "the failed start must not count"
     run(scenario())
 
 
@@ -346,7 +350,7 @@ def test_reset_refuses_to_clear_anything_if_the_backup_cannot_be_saved(env):
 def test_export_is_a_private_excel_file_with_standings_and_text_only_cells(env):
     async def scenario():
         await env.play_week()
-        storage.set_ballot_picks("week-1", "9", "zed", {"Anime": "=1+1"})
+        storage.upsert_prediction("week-1", "9", "=1+1", ["One Piece"], 1)      # a hostile username
         i = env.inter(env.admin)
         await env.backups.export.callback(env.backups, i)
         sent = i.sent[-1]
@@ -357,7 +361,7 @@ def test_export_is_a_private_excel_file_with_standings_and_text_only_cells(env):
         rows = list(wb["standings"].iter_rows(values_only=True))
         assert rows[0] == ("rank", "username", "season_points")
         assert {r[1]: r[2] for r in rows[1:]} == {"alice": 20, "bob": 20}
-        cell = next(c for row in wb["ballot_picks"].iter_rows() for c in row if c.value == "=1+1")
+        cell = next(c for row in wb["predictions"].iter_rows() for c in row if c.value == "=1+1")
         assert cell.data_type == "s", "a member's text must never become an Excel formula"
     run(scenario())
 

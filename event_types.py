@@ -8,6 +8,7 @@ Every event ranks a top 10. An event type can add to that, and everything about 
   - announce:       extra text for the "predictions are open" post
   - score:          extra points (and a section for the results post) on top of the ranked scoring
   - position_multipliers: ranks that pay a multiple of the week's points (e.g. rank 5 pays 5x)
+  - uses_previous_chart:  its points depend on the week before, so correcting that chart means re-scoring this week
 Hooks are plain synchronous functions that may read storage; the bot runs them in a worker thread.
 
 To add an event type: write its hooks, add an EventType to EVENT_TYPES below, and it appears in /event-template and
@@ -38,6 +39,7 @@ class EventType:
     announce: Optional[Callable] = None         # (week_id) -> (how_text | None, [rows], [(heading, lines)])
     score: Optional[Callable] = None            # (week_id, predictions, actual) -> ([(points, rows)], [(heading, lines)])
     position_multipliers: tuple = ()            # ((position, factor), ...): those ranks pay factor x the week's points
+    uses_previous_chart: bool = False           # scored against the previous week's results
 
 
 # ---- Ups and Downs --------------------------------------------------------------------------------------------------
@@ -140,6 +142,7 @@ UPDOWN = EventType(
     score_problem=_updown_score_problem,
     announce=_updown_announce,
     score=_updown_score,
+    uses_previous_chart=True,
 )
 
 # ---- Gear 5 -----------------------------------------------------------------------------------------------------------

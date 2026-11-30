@@ -73,17 +73,16 @@ class RankedForm:
     """State for one person filling in the two-step form.
 
     finish(interaction, canonical) is called once the full, valid 10-slot list is ready and is
-    responsible for saving it and answering the user. precheck(interaction) -> bool runs after the
-    first step and must reply itself when it returns False.
+    responsible for saving it and answering the user.
     """
 
-    def __init__(self, *, noun: str, prefill: list, source_note: str, reject_prefix: str, finish, precheck=None):
+    def __init__(self, *, noun: str, prefill: list, source_note: str, reject_prefix: str, finish):
         self.noun = noun
         self.prefill = (list(prefill) + [""] * 10)[:10]
         self.source_note = source_note
         self.reject_prefix = reject_prefix
         self.finish = finish
-        self.precheck = precheck
+        self.view = None
         self.part_one: list = []
         self.first_interaction: "discord.Interaction | None" = None
 
@@ -109,16 +108,14 @@ class RankedForm:
         if errors:
             await reply(interaction, self._rejected(errors))
             return
-        if self.precheck is not None and not await self.precheck(interaction):
-            return
-
         self.part_one, self.first_interaction = canonical, interaction
         shown = "\n".join(f"{i}. {t or '(empty)'}" for i, t in enumerate(canonical, start=1))
         keep = [t for t in self.prefill[5:] if t]
         tail = f" It currently has {len(keep)} entr{'y' if len(keep) == 1 else 'ies'} in 6-10." if keep else ""
+        self.view = ContinueView(self, interaction.user.id)
         await interaction.response.send_message(
             f"{self.noun}s 1-5 are good:\n{shown}\n\nContinue with 6-10, or save now and keep 6-10 as they are.{tail}",
-            view=ContinueView(self, interaction.user.id),
+            view=self.view,
             ephemeral=True,
         )
 
@@ -138,6 +135,7 @@ class RankedForm:
         if errors:
             await reply(interaction, self._rejected(errors))
             return
+        self.view.stop()      # otherwise its timer later overwrites the result with "that form timed out"
         await self.finish(interaction, canonical)
 
     async def expire(self):

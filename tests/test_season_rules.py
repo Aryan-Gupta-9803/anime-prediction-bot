@@ -289,7 +289,7 @@ def test_season_rule_change_leaves_scored_weeks_alone_and_applies_to_the_next_sc
         scored = {s["username"]: storage.score_points(s) for s in storage.list_scores("week-1")}
         i = env.inter(env.admin)
         await env.season.season_rule.callback(env.season, i, choice("minority-multiplier"))
-        assert "week-1 already scored under the old rule and keep those scores" in i.all_text
+        assert "Week 1 already scored under the old rule and keep those scores" in i.all_text
         assert {s["username"]: storage.score_points(s) for s in storage.list_scores("week-1")} == scored
 
         # re-scoring now uses the new rule (2 players is too few, so it says multipliers are off)

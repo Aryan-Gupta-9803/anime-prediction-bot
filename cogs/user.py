@@ -31,19 +31,6 @@ def _jump_url(channel, message_id) -> str:
     return f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message_id}"
 
 
-async def _open_week_or_explain(interaction: discord.Interaction, week_id: str):
-    """Re-checks at submit time that this event is still the open one (a host may have
-    locked it, or started a new one, while the form was open)."""
-    week = await storage.aio.get_current_week()
-    if week is None or week["week_id"] != week_id:
-        await reply(interaction, "That event has ended or been replaced. Nothing was saved; run `/pick` again.")
-        return None
-    if storage.week_is_locked(week):
-        await reply(interaction, f"Predictions for {style.week_label(week_id)} were locked before you submitted. Nothing was saved.")
-        return None
-    return week
-
-
 async def _picks_channel_or_explain(interaction: discord.Interaction):
     channel = await get_text_channel(interaction.client, "user_channel_id")
     if channel is None:
@@ -78,16 +65,14 @@ async def _finish_picks(
     interaction: discord.Interaction, week_id: str, canonical: list, summary: str = "", extras: dict = None,
     event=None,
 ):
-    """Saves a validated ten-slot pick (empty slots allowed) and posts/updates the member's embed.
+    """Saves a validated ten-slot pick (empty slots allowed) and posts/updates the member's embed. The caller holds
+    picks_lock and has checked the week is open.
     `summary` is extra text for the private reply: what the edit changed. `extras` is {key: value} for the event's
     extra pick fields; `event` is the week's EventType (needed to show them)."""
-    if await _open_week_or_explain(interaction, week_id) is None:
-        return
     channel = await _picks_channel_or_explain(interaction)
     if channel is None:
         return
 
-    await interaction.response.defer(ephemeral=True)
     user_id = str(interaction.user.id)
     existing = await storage.aio.get_prediction(week_id, user_id)
     sections = [(style.week_label(week_id), [row(i, esc(t) if t else "-") for i, t in enumerate(canonical, start=1)])]
@@ -119,7 +104,7 @@ async def _finish_picks(
 async def _prefill_ranks(week_id: str, user_id: str, valid_titles: list):
     """What to pre-fill the form with: this week's pick if there is one, otherwise the member's
     last submission from any earlier week. Titles that are no longer on the list are dropped.
-    Returns (ranks, note) where note says where carried-over picks came from."""
+    Returns (ranks, note, gone): note says where carried-over picks came from, gone is {rank: title} for the dropped."""
     existing = await storage.aio.get_prediction(week_id, user_id)
     if existing:
         ranks, note = storage.prediction_ranks(existing), ""
@@ -128,7 +113,8 @@ async def _prefill_ranks(week_id: str, user_id: str, valid_titles: list):
         ranks, note = (storage.prediction_ranks(last), f"copied from {style.week_label(last['week_id'])}") if last else ([""] * 10, "")
     by_norm = {storage.normalize(t): t for t in valid_titles}
     cleaned = [by_norm.get(storage.normalize(t), "") if t else "" for t in ranks]
-    return cleaned, (note if any(cleaned) else "")
+    gone = {pos: t for pos, (t, kept) in enumerate(zip(ranks, cleaned), start=1) if t and not kept}
+    return cleaned, (note if any(cleaned) else ""), gone
 
 
 def _breakdown_lines(raw: str) -> list:
@@ -138,12 +124,14 @@ def _breakdown_lines(raw: str) -> list:
         return []
     lines = []
     for r in rows:
+        if "position" not in r:      # a row from an old awards ballot
+            continue
         bonus = f" x{r['multiplier']:g}" if r.get("multiplier") else ""
         lines.append(row(r["position"], f"{esc(r['predicted']) or '-'} — {pts(r['points'])} ({r['reason']}{bonus})"))
     return lines
 
 
-def _how_to_pick(week_id: str, ranks: list, note: str, event=None, extras: dict = None) -> discord.Embed:
+def _how_to_pick(week_id: str, ranks: list, note: str, event=None, extras: dict = None, gone: dict = None) -> discord.Embed:
     """What a bare /pick shows: the member's current picks and how the rank fields work."""
     label = style.week_label(week_id) + (f" ({note})" if note else "")
     shown = [row(i, esc(t) if t else "-") for i, t in enumerate(ranks, start=1)] if any(ranks) else ["You haven't picked yet."]
@@ -154,6 +142,10 @@ def _how_to_pick(week_id: str, ranks: list, note: str, event=None, extras: dict 
         "Choose `(leave empty)` to empty a rank.",
     ]
     sections = [(f"Your picks: {label}", shown)]
+    if gone:
+        sections.append(("Removed titles", [
+            f"'{esc(t)}' is no longer on the season list. Choose another for `rank-{pos}`." for pos, t in gone.items()
+        ]))
     if event is not None and event.fields:
         have = extras or {}
         sections.append((
@@ -192,6 +184,13 @@ class UserCommands(commands.Cog):
     ):
         """Fill in the rank fields to submit or change picks; ranks left out keep their current pick."""
         given_extras = pick_fields.collect(locals(), event_types.all_fields())
+        given = given_ranks(rank_1, rank_2, rank_3, rank_4, rank_5, rank_6, rank_7, rank_8, rank_9, rank_10)
+        await interaction.response.defer(ephemeral=True)      # first: waiting for the lock can outlast Discord's 3 seconds
+        # One at a time, and closing a week waits its turn: no pick lands after a lock or overwrites another edit.
+        async with interaction.client.picks_lock:
+            await self._handle_pick(interaction, given, given_extras)
+
+    async def _handle_pick(self, interaction: discord.Interaction, given: dict, given_extras: dict):
         week = await storage.aio.get_current_week()
         if week is None:
             await reply(interaction, "No event is open right now.")
@@ -201,7 +200,6 @@ class UserCommands(commands.Cog):
             return
 
         user_id = str(interaction.user.id)
-        given = given_ranks(rank_1, rank_2, rank_3, rank_4, rank_5, rank_6, rank_7, rank_8, rank_9, rank_10)
         if week["type"] == "ballot":
             await reply(interaction, f"{style.week_label(week['week_id'])} is an awards ballot, and ballots are switched off for now.")
             return
@@ -209,11 +207,11 @@ class UserCommands(commands.Cog):
         week_id = week["week_id"]
         event = event_types.get(week["type"])
         titles = await storage.aio.get_anime_list()
-        ranks, note = await _prefill_ranks(week_id, user_id, titles)
+        ranks, note, gone = await _prefill_ranks(week_id, user_id, titles)
         current_extras = pick_fields.typed(event.fields, await storage.aio.get_pick_extras(week_id, user_id))
 
         if not given and not given_extras:
-            await reply(interaction, embed=_how_to_pick(week_id, ranks, note, event, current_extras))
+            await reply(interaction, embed=_how_to_pick(week_id, ranks, note, event, current_extras, gone))
             return
 
         errors, canonical, notes = merge_rank_edits(ranks, given, titles)
@@ -232,6 +230,10 @@ class UserCommands(commands.Cog):
         summary = "\nChanged: " + ", ".join(changed) + "."
         if kept:
             summary += f" Kept {kept} other rank(s) from your {'current picks' if not note else 'last picks'}{where}."
+        notes += [
+            f"'{esc(t)}' is no longer on the season list, so rank #{pos} is now empty."
+            for pos, t in gone.items() if pos not in given
+        ]
         if notes:
             summary += "\n" + "\n".join(notes)
         if extras:

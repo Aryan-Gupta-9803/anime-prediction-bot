@@ -43,6 +43,9 @@ class PredictionBot(commands.Bot):
             tree_cls=PredictionTree,
             help_command=None,
         )
+        # Held while a pick is saved and while a week closes, so they take turns.
+        # shortcut: one lock for everyone, so picks queue behind each other; per-member locks if a deadline rush feels slow.
+        self.picks_lock = asyncio.Lock()
 
     async def setup_hook(self):
         # Hosts stop bots with SIGTERM; turn it into a normal shutdown so close() can post a final backup.

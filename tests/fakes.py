@@ -1,8 +1,20 @@
 """In-memory stand-ins for discord.py objects, faithful to the calls the bot makes."""
+import asyncio
 import datetime
 import itertools
 
 import discord
+
+import storage
+
+
+def leftover_ballot(week_id: str):
+    """An awards-ballot week as an old database holds it. The bot can no longer create one."""
+    with storage._tx() as conn:
+        conn.execute("INSERT INTO weeks(week_id, type, note, locked, created_at) VALUES (?, 'ballot', '', 0, '')", (week_id,))
+        conn.execute("INSERT INTO ballot_categories(week_id, ord, category, points, correct_answer) "
+                     "VALUES (?, 1, 'Anime', 10, '')", (week_id,))
+        storage._set_config(conn, "current_week_id", week_id)
 
 
 # ---- discord fakes -----------------------------------------------------------------------------
@@ -144,6 +156,7 @@ class FakeClient:
         self.owner = None
         self.team = None
         self.users = {}
+        self.picks_lock = asyncio.Lock()
 
     def add_channel(self, channel):
         self.channels[channel.id] = channel

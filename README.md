@@ -84,8 +84,8 @@ the two-step results form, pre-filled with the saved results.
 ### Remembered picks
 
 Each member's most recent picks are remembered, separately from the season, so a new week (and the week after a
-`/reset`) starts from them: any rank you leave out of `/pick` keeps that title. Titles that are no longer on the list are left blank. This week's own pick always
-wins over the remembered one.
+`/reset`) starts from them: any rank you leave out of `/pick` keeps that title. Titles that are no longer on the list
+are left blank, and `/pick` names each one and its rank. This week's own pick always wins over the remembered one.
 
 ### Scoring
 
@@ -124,7 +124,8 @@ template's points, plus the season rule if one is set) and the Ups and Downs poi
   worse one; it has to be on both charts. New entries and titles that dropped off don't count (two switches at the top of
   the Ups and Downs section in `scoring.py` change that, and the announcement text follows them).
 - **Last week must be scored first.** The week it compares with is the event right before it. Starting the event, and
-  `/end-week`, both refuse until that week has results, and the announcement shows that chart for reference.
+  `/end-week`, both refuse until that week has results, and the announcement shows that chart for reference. If you
+  correct that earlier chart after the Ups and Downs week is scored, `/end-week` tells you to re-score the later week.
 - **`/pick`:** Discord can't hide options, so `ups` and `downs` are always listed (0-10, optional). In an ordinary week
   they're refused; in this week both are needed the first time, and after that a member can change either on its own.
   Together they can't exceed 10. They aren't carried over to other weeks.
@@ -150,9 +151,8 @@ and its multiplier, and `/my-score` shows it on the rows it changed. The knobs (
 `/season-rule` changes the rule mid-season (it posts the new rule in announcements). Weeks already scored keep their
 scores until you re-run `/end-week week:<id>` for them; weeks scored from then on use the new rule.
 
-Not built: the joker weeks, the unused "RESERVED" upper/lower-half idea from the original workbook, and (switched off
-for now) the awards ballot. The ballot's storage and scoring code is still in the project so old backups restore and
-it can be brought back, but there is no command to start one.
+Not built: the joker weeks and the unused "RESERVED" upper/lower-half idea from the original workbook. The awards
+ballot was removed (git history has it, up to commit `fc01656`); its database tables stay so old backups restore.
 
 ## Backups
 
@@ -167,9 +167,13 @@ it can be brought back, but there is no command to start one.
 - **Restore by hand:** `/restore` uses the newest backup that has data in it (so it skips the empty one posted after a
   `/reset`). To roll back further, download an older file from the channel and run `/restore` with it attached. A
   damaged or unrelated file is refused, and what you're replacing is saved first, so a restore can itself be undone.
+  Run `/backup` once you're happy, so the restored data becomes the newest backup.
 - **Restore automatically:** if the bot starts with no database (a new host, or the disk was wiped), it restores the
-  newest backup before doing anything else. If it can't read the backup channel at that moment it refuses to start
-  rather than running empty, so nothing gets silently lost.
+  newest backup before doing anything else. If it can't read the channel or download that file at that moment it refuses
+  to start (and tries again on the next start) rather than running empty or falling back to older data.
+- **Only the bot's own files are picked automatically.** A backup someone else uploads to the channel (an edited copy,
+  say) is ignored unless a host attaches it to `/restore`. The same applies after moving to a new bot account: attach
+  the newest file once.
 - **The trade-off of a weekly schedule:** everything is safe once a week is scored, but picks and edits made since the
   last backup exist only on the host's disk. If the disk is lost mid-week, they are gone (a week at most; less if you
   ran `/backup`). Set `BACKUP_EVERY_DAYS=1` for a daily safety net.
@@ -209,15 +213,22 @@ python bot.py
 5. `/end-week` already posted a backup of the scored week to the backup channel; run `/backup` for another. `/help-admin` shows the last one.
 6. `/export` for the Excel copy, then `/reset` and `/restore` to see the round trip.
 
-## Deploying (Kerit Cloud / Space-Node)
+## Deploying (Wispbyte, or any host that runs one Python file)
 
-1. Push this folder to a private GitHub repo (`.env` and the `data/` folder are gitignored).
-2. Connect the host to the repo and set the start command to `python bot.py` (Python 3.10 or newer).
-3. Add `DISCORD_TOKEN`, `GUILD_ID` and `BACKUP_CHANNEL_ID` as environment variables (and optionally
-   `ADMIN_ROLE_NAME`). If the host offers a persistent folder or volume, set `DATA_DIR` to it; if not, that's fine,
-   because a wiped disk restores from the backup channel on the next start.
-4. Run exactly one instance, and stop any copy on your own machine first. Two instances would each keep their own
-   database and both post backups.
+1. Create the server with Python 3.10 or newer, upload [`hosting/wispbyte_start.py`](hosting/wispbyte_start.py) as
+   `start.py` and set it as the main file.
+2. Add a `.env` file there with `DISCORD_TOKEN`, `GUILD_ID` and `BACKUP_CHANNEL_ID` (and optionally the other settings
+   in `.env.example`).
+3. Start it. On every start the launcher resets the server's code to the newest commit on GitHub's `main` branch,
+   installs the pinned packages in `requirements.txt` and runs the bot. `.env`, `data/` and the server's `start.py` are
+   left alone; an edit made on the server to any file that is in the repo is overwritten. A push goes live at the next
+   restart. If GitHub can't be reached, the console says "Could not update from GitHub" and the old code runs. (The
+   launcher is stored under another name on purpose: a tracked `start.py` would be overwritten by a push, and deleted by
+   a rollback.)
+4. If the host's disk is wiped, the bot restores from the backup channel on the next start.
+
+Run exactly one instance, and stop any copy on your own machine first. Two instances would each keep their own
+database and both post backups.
 
 ## Adding to the bot later
 

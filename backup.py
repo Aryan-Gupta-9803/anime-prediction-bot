@@ -97,9 +97,11 @@ async def try_backup(client, reason: str, keep: bool = False) -> "str | None":
     for the caller to mention, or None on success; never raises."""
     try:
         await post_backup(client, reason, keep=keep)
-    except BackupError as e:
-        state.last_error = str(e)
-        return str(e)
+    except Exception as e:  # noqa: BLE001 - the caller still has results to report
+        if not isinstance(e, BackupError):
+            log.exception("Backup failed")
+        state.last_error = str(e) if isinstance(e, BackupError) else f"{type(e).__name__}: {e}"
+        return state.last_error
     state.last_error = None
     return None
 
@@ -120,40 +122,48 @@ async def _prune(client, channel):
 
 
 async def iter_backups(client):
-    """Backup messages in the channel, newest first."""
+    """The backups this bot posted, newest first. A file someone else shares in the channel (an edited copy, say) is
+    never picked up by itself; a host can still attach it to /restore."""
     channel = await get_backup_channel(client)
     try:
         async for message in channel.history(limit=HISTORY_LIMIT):
-            if _attachment(message):
+            if message.author.id == client.user.id and _attachment(message):
                 yield message
     except discord.Forbidden as e:
         raise BackupError(
             "I can't read the backup channel's history (I need Read Message History there)."
         ) from e
+    except discord.HTTPException as e:
+        raise BackupError(f"Couldn't read the backup channel ({e.status}). Try again in a minute.") from e
 
 
 async def read_backup(message: discord.Message) -> bytes:
+    """The file's bytes. InvalidBackup means this file is no use; BackupError means it couldn't be fetched."""
     attachment = _attachment(message)
     if attachment is None:
-        raise BackupError("That message has no backup file.")
+        raise storage.InvalidBackup("that message has no backup file")
     if attachment.size > MAX_BACKUP_BYTES:
-        raise BackupError("That backup file is too large to restore.")
+        raise storage.InvalidBackup("the file is too large to restore")
     try:
         return await attachment.read()
     except discord.HTTPException as e:
-        raise BackupError(f"Couldn't download the backup file ({e.status}).") from e
+        raise BackupError(
+            f"Couldn't download the backup of {when(message)} ({e.status}). Try again in a minute; if that file keeps "
+            "failing, delete its message."
+        ) from e
 
 
 async def latest_valid_backup(client, require_data: bool = False):
     """(message, bytes, summary) for the newest backup that passes validation, or None.
-    Damaged or unrelated files are skipped rather than blocking a restore. With require_data,
+    Damaged files are skipped rather than blocking a restore, but a failed download raises: falling back to an older
+    file would quietly bring back old data. With require_data,
     backups of an empty season are skipped too: after a /reset the automatic backup of the empty
     state is the newest file, and someone running /restore wants the season they just cleared."""
     async for message in iter_backups(client):
         try:
             data = await read_backup(message)
             info = await asyncio.to_thread(storage.inspect_snapshot, data)
-        except (BackupError, storage.InvalidBackup) as e:
+        except storage.InvalidBackup as e:
             log.warning("Skipping backup from %s: %s", when(message), e)
             continue
         if require_data and not any(info[k] for k in ("weeks", "submissions", "titles")):
@@ -170,11 +180,10 @@ async def prepare_storage(client, path: "str | None" = None) -> str:
         await asyncio.to_thread(storage.seed_default_templates)
         return "existing"
 
+    # Nothing is written until this succeeds, so if it fails (or the process dies here) the next start tries again.
     try:
         found = await latest_valid_backup(client)
     except BackupError as e:
-        # Don't leave behind an empty database: the next start would think it's an established one.
-        await asyncio.to_thread(storage.discard_db)
         raise BackupError(
             "This looks like a fresh install, and I can't check the backup channel for data to restore. "
             f"Fix that first so nothing is lost. {e}"

@@ -167,37 +167,3 @@ def compute_minority_scores(predictions: list, actual: list, rules: dict):
     for title, mult, picked in ordered:          # at most 10: only titles on the real chart can earn points
         notes.append((title, f"x{mult:g} ({picked} of {players} players had it in their top {BONUS_RANKS})"))
     return results, notes
-
-
-def compute_ballot_score(picks: list, categories: list):
-    """picks: [{category, guess}, ...] for one user.
-    categories: [{category, points, correct_answer}, ...] for the event.
-
-    Each category is independent: its fixed point value if the guess matches the correct
-    answer, 0 otherwise. No ranking, no partial credit."""
-    guess_by_category = {normalize(p["category"]): p["guess"] for p in picks}
-    breakdown = []
-    total = 0
-    for c in categories:
-        correct = c.get("correct_answer", "")
-        guess = guess_by_category.get(normalize(c["category"]), "")
-        try:
-            points_value = int(c["points"])
-        except (TypeError, ValueError):
-            points_value = 0
-
-        if not correct:
-            points, reason = 0, "not judged yet"
-        elif not guess:
-            points, reason = 0, "no guess"
-        elif normalize(guess) == normalize(correct):
-            points, reason = points_value, "correct"
-        else:
-            points, reason = 0, "incorrect"
-
-        total += points
-        breakdown.append(
-            {"category": c["category"], "guess": guess, "correct": correct, "points": points, "reason": reason}
-        )
-
-    return total, breakdown

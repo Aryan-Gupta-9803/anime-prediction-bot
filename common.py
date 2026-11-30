@@ -1,5 +1,6 @@
 import logging
 
+import aiohttp
 import discord
 from discord import app_commands
 
@@ -15,6 +16,7 @@ log = logging.getLogger("predictionbot")
 REQUIRED_PICKS_PERMS = ("view_channel", "send_messages", "embed_links", "read_message_history")
 REQUIRED_ANNOUNCE_PERMS = ("view_channel", "send_messages", "embed_links")
 REQUIRED_BACKUP_PERMS = ("view_channel", "send_messages", "attach_files", "read_message_history")
+NOT_POSTED = "I couldn't post to the announcement channel. Check `/setup` and my permissions."
 
 
 async def reply(interaction: discord.Interaction, content=None, **kwargs):
@@ -66,11 +68,26 @@ async def post_or_edit_embed(channel, existing_message_id, embed: discord.Embed)
     return (await channel.send(embed=embed)).id
 
 
-async def send_paged(channel, title: str, lines: list, footer: str = "", subheading=None, content=None):
-    """Posts a long list as one or more embeds so nothing hits Discord's size limits. `content` is the
-    greeting line shown above the first embed."""
-    for i, page in enumerate(style.paged(title, lines, subheading=subheading, footer=footer or None)):
-        await channel.send(content=content if i == 0 else None, embed=page)
+async def announce(client: discord.Client, *messages: dict) -> bool:
+    """Posts to the announcement channel, one message per dict of send() arguments. Returns False if the channel can't
+    be reached or Discord refuses, so the command can say so and still finish its work."""
+    channel = await get_text_channel(client, "announcement_channel_id")
+    if channel is None:
+        return False
+    try:
+        for message in messages:
+            await channel.send(**message)
+    except (discord.HTTPException, aiohttp.ClientError, OSError) as e:
+        log.warning("Couldn't post an announcement: %s", e)
+        return False
+    return True
+
+
+def paged_messages(title: str, lines: list, footer: str = "", subheading=None, content=None) -> list:
+    """A long list as announce() messages, split so nothing hits Discord's size limits. `content` is the greeting line
+    shown above the first one."""
+    pages = style.paged(title, lines, subheading=subheading, footer=footer or None)
+    return [{"content": content if i == 0 else None, "embed": page} for i, page in enumerate(pages)]
 
 
 def ranking(totals: dict) -> list:

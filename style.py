@@ -6,7 +6,8 @@ import discord
 from textutil import chunk_lines, num
 
 ACCENT = discord.Colour(0xE7CA4D)   # the gold bar on the server's existing embeds
-PAGE_LIMIT = 3500                   # room left for the heading inside Discord's 4096 cap
+DESCRIPTION_LIMIT = 4096            # Discord's cap on one embed's text
+PAGE_LIMIT = 3500                   # room left for the heading inside that cap
 
 
 def row(label, value) -> str:

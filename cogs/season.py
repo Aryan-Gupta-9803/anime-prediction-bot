@@ -7,13 +7,14 @@ import backup
 import storage
 from common import (
     ConfirmView,
+    NOT_POSTED,
     REQUIRED_ANNOUNCE_PERMS,
     REQUIRED_PICKS_PERMS,
     SafeModal,
-    get_text_channel,
+    announce,
     missing_permissions,
+    paged_messages,
     reply,
-    send_paged,
 )
 import season_rules
 import style
@@ -60,20 +61,17 @@ class StartModal(SafeModal, title="Season anime list"):
         dropped = len(titles) - saved
 
         notes = []
-        channel = await get_text_channel(interaction.client, "announcement_channel_id")
-        if channel is None:
-            notes.append("I couldn't post the list: the announcement channel isn't reachable. Re-run `/setup`.")
-        else:
-            ordered = await storage.aio.get_anime_list()
-            await send_paged(
-                channel,
-                "New season: eligible anime",
-                [row(i, esc(t)) for i, t in enumerate(ordered, start=1)],
-                subheading="Pick from these titles with /pick. See them again any time with /anime-list.",
-                content="Hello everyone! The **new season** is here, and these are the anime you can predict!",
-            )
-            if not season_rules.is_standard(rule):
-                await channel.send(embed=rule_embed(rule))
+        ordered = await storage.aio.get_anime_list()
+        messages = paged_messages(
+            "New season: eligible anime",
+            [row(i, esc(t)) for i, t in enumerate(ordered, start=1)],
+            subheading="Pick from these titles with /pick. See them again any time with /anime-list.",
+            content="Hello everyone! The **new season** is here, and these are the anime you can predict!",
+        )
+        if not season_rules.is_standard(rule):
+            messages.append({"embed": rule_embed(rule)})
+        if not await announce(interaction.client, *messages):
+            notes.append(NOT_POSTED)
 
         text = f"Season started with **{saved}** titles"
         text += f" ({dropped} duplicate line(s) ignored)." if dropped else "."
@@ -88,8 +86,8 @@ class StartModal(SafeModal, title="Season anime list"):
 
 
 async def anime_autocomplete(interaction: discord.Interaction, current: str):
-    needle = current.lower()
-    titles = [t for t in await storage.aio.get_anime_list() if needle in t.lower()]
+    needle = storage.normalize(current)
+    titles = [t for t in await storage.aio.get_anime_list() if needle in storage.normalize(t)]
     return [app_commands.Choice(name=t[:100], value=t[:100]) for t in titles][:25]
 
 
@@ -168,25 +166,22 @@ class Season(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
         await storage.aio.set_season_rule(chosen.key)
-        channel = await get_text_channel(interaction.client, "announcement_channel_id")
-        posted = False
-        if channel is not None:
-            try:
-                await channel.send(
-                    content="Hello everyone! The **season rule** has changed.", embed=rule_embed(chosen)
-                )
-                posted = True
-            except discord.Forbidden:
-                pass
-        scored = [w["week_id"] for w in await storage.aio.list_weeks() if await storage.aio.week_has_results(w)]
+        posted = await announce(
+            interaction.client,
+            {"content": "Hello everyone! The **season rule** has changed.", "embed": rule_embed(chosen)},
+        )
+        scored = [
+            style.week_label(w["week_id"])
+            for w in await storage.aio.list_weeks() if await storage.aio.week_has_results(w)
+        ]
         text = f"Season rule is now **{chosen.name}** (it was **{current.name}**). Weeks scored from now on use it."
         if scored:
             text += (
                 f"\n{', '.join(scored)} already scored under the old rule and keep those scores. "
-                "Run `/end-week week:<id>` again for any week you want re-scored."
+                "Run `/end-week` again, choosing that week in `week`, for any you want re-scored."
             )
         if not posted:
-            text += "\nI couldn't post the announcement. Check `/setup` and my permissions."
+            text += "\n" + NOT_POSTED
         await reply(interaction, text)
 
     @app_commands.command(name="add-anime", description="Add one anime to the current season's valid list")

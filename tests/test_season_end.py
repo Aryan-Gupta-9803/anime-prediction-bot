@@ -87,7 +87,7 @@ def test_unscored_weeks_need_a_confirmation_and_open_ones_get_locked(env):
         await env.weeks.event_template.callback(env.weeks, env.inter(env.admin), "Standard", None, "")     # week-2, never scored
 
         task, i = await env.start_command(lambda i: env.weeks.end_season.callback(env.weeks, i))
-        assert "week-2" in i.sent[0].text and "won't count" in i.sent[0].text
+        assert "Week 2" in i.sent[0].text and "won't count" in i.sent[0].text
         await env.click(env.confirm_view(i), 1)
         await task
         assert not storage.season_ended() and not final_embeds(env)
@@ -123,7 +123,7 @@ def test_a_long_final_leaderboard_is_split_into_pages_that_fit_discord(env):
 def test_scoring_a_week_backs_it_up_and_a_backup_failure_does_not_undo_the_scoring(env):
     async def scenario():
         await env.play_week()
-        assert any("week-1 scored" in m.content for m in backup_files(env))
+        assert any("Week 1 scored" in m.content for m in backup_files(env))
 
         # next week, with the backup channel unwritable: results are still saved and posted, with a heads-up
         env.backups_channel.forbid_send = True

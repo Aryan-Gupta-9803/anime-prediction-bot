@@ -124,8 +124,9 @@ def _init_schema(conn: sqlite3.Connection):
 
 
 def open_db(path: "str | None" = None) -> bool:
-    """Opens (creating if needed) the database. Returns True when it is brand new, which is the
-    moment to look for a backup to restore. A damaged file is moved aside and counts as new."""
+    """Opens (creating if needed) the database. Returns True while it is empty and nothing has ever been written to it
+    (brand new, or a first start never finished), which is the moment to look for a backup to restore. A damaged file is moved
+    aside and counts as new; one that only can't be used right now (locked, disk error) raises and is left alone."""
     global _conn, _path
     path = path or os.path.join(os.environ.get("DATA_DIR", "data"), "prediction.db")
     with _lock:
@@ -133,21 +134,23 @@ def open_db(path: "str | None" = None) -> bool:
             _conn.close()
             _conn = None
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        fresh = not os.path.exists(path)
+        conn = None
         try:
             conn = _connect(path)
-            if not fresh and conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("quick_check failed")
             _init_schema(conn)
-        except sqlite3.DatabaseError:
-            with contextlib.suppress(Exception):
+        except sqlite3.DatabaseError as e:
+            if conn is not None:
                 conn.close()
+            if isinstance(e, sqlite3.OperationalError):
+                raise
             os.replace(path, f"{path}.corrupt-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}")
-            fresh = True
             conn = _connect(path)
             _init_schema(conn)
         _conn, _path = conn, path
-        return fresh
+        # Both must hold: a database with anything in it is never "new", because new ones get a backup restored over them.
+        return _meta("revision") == "0" and not has_data()
 
 
 def close_db():
@@ -156,17 +159,6 @@ def close_db():
         if _conn is not None:
             _conn.close()
             _conn = None
-
-
-def discard_db():
-    """Closes and deletes the database file. Used when startup must abort before the database
-    holds anything, so the next start still counts as a fresh install."""
-    with _lock:
-        path = _path
-        close_db()
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            with contextlib.suppress(OSError):
-                os.remove((path or "") + suffix)
 
 
 def _q(sql: str, params=()) -> list:
@@ -228,10 +220,6 @@ def set_season_rule(key: str):
 
 def get_anime_list() -> list:
     return [r["title"] for r in _q("SELECT title FROM anime ORDER BY id")]
-
-
-def get_anime_set() -> set:
-    return {normalize(t) for t in get_anime_list()}
 
 
 def add_anime(title: str) -> bool:
@@ -507,75 +495,10 @@ def score_points(record: dict):
         return 0
 
 
-# ---- Awards-ballot events ------------------------------------------------------------------------------------------
-
-def create_ballot_event(week_id: str, note: str, categories: list):
-    """categories: [(name, points), ...] in display order."""
-    with _tx() as conn:
-        conn.execute(
-            "INSERT INTO weeks(week_id, type, note, locked, created_at) VALUES (?, 'ballot', ?, 0, ?)",
-            (week_id, note, now_iso()),
-        )
-        conn.executemany(
-            "INSERT INTO ballot_categories(week_id, ord, category, points, correct_answer) VALUES (?, ?, ?, ?, '')",
-            [(week_id, i, name, points) for i, (name, points) in enumerate(categories, 1)],
-        )
-        _set_config(conn, "current_week_id", week_id)
-
+# ---- Awards ballots (removed; these only read what an older database may still hold) --------------------------------
 
 def get_ballot_categories(week_id: str) -> list:
     return _q("SELECT * FROM ballot_categories WHERE week_id = ? ORDER BY ord", (week_id,))
-
-
-def set_ballot_correct_answers(week_id: str, answers: list):
-    """answers: [(category, answer), ...]. Returns (applied_count, unknown_categories)."""
-    with _tx() as conn:
-        by_name = {
-            normalize(r["category"]): r["ord"]
-            for r in conn.execute("SELECT ord, category FROM ballot_categories WHERE week_id = ?", (week_id,))
-        }
-        unknown, applied = [], 0
-        for category, answer in answers:
-            ord_ = by_name.get(normalize(category))
-            if ord_ is None:
-                unknown.append(category)
-                continue
-            conn.execute(
-                "UPDATE ballot_categories SET correct_answer = ? WHERE week_id = ? AND ord = ?",
-                (answer, week_id, ord_),
-            )
-            applied += 1
-        return applied, unknown
-
-
-def set_ballot_picks(week_id: str, user_id: str, username: str, picks: dict):
-    """picks: {category: guess}. Replaces this user's previous picks for the event."""
-    with _tx() as conn:
-        conn.execute("DELETE FROM ballot_picks WHERE week_id = ? AND user_id = ?", (week_id, str(user_id)))
-        conn.executemany(
-            "INSERT INTO ballot_picks(week_id, user_id, username, category, guess) VALUES (?, ?, ?, ?, ?)",
-            [(week_id, str(user_id), username, cat, guess) for cat, guess in picks.items() if guess],
-        )
-
-
-def get_ballot_picks(week_id: str, user_id: "str | None" = None) -> list:
-    if user_id is None:
-        return _q("SELECT * FROM ballot_picks WHERE week_id = ? ORDER BY rowid", (week_id,))
-    return _q("SELECT * FROM ballot_picks WHERE week_id = ? AND user_id = ? ORDER BY rowid", (week_id, str(user_id)))
-
-
-def get_ballot_submission(week_id: str, user_id: str):
-    return _one("SELECT * FROM ballot_submissions WHERE week_id = ? AND user_id = ?", (week_id, str(user_id)))
-
-
-def upsert_ballot_submission(week_id: str, user_id: str, username: str, message_id):
-    with _tx() as conn:
-        conn.execute(
-            "INSERT INTO ballot_submissions(week_id, user_id, username, message_id, submitted_at) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(week_id, user_id) DO UPDATE SET username = excluded.username, "
-            "message_id = excluded.message_id, submitted_at = excluded.submitted_at",
-            (week_id, str(user_id), username, str(message_id or ""), now_iso()),
-        )
 
 
 def count_submissions(week: dict) -> int:
@@ -726,8 +649,8 @@ def restore_snapshot(data: bytes) -> dict:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
         _init_schema(_db())
-        with _tx():
-            pass  # bump the revision so the restored state is backed up again as the newest snapshot
+        # Counts as a change, so the restored state gets backed up again and becomes the newest snapshot.
+        _db().execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision'")
     return info
 
 

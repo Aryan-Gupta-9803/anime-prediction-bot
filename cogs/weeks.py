@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 
 import discord
 from discord import app_commands
@@ -9,14 +10,15 @@ import backup
 import storage
 from common import (
     ConfirmView,
+    NOT_POSTED,
     acknowledge,
-    get_text_channel,
+    announce,
     given_ranks,
+    paged_messages,
     rank_options,
     ranking,
     reply,
     season_totals,
-    send_paged,
     week_autocomplete,
 )
 import event_types
@@ -81,11 +83,7 @@ def _leaderboard_lines(totals: dict, names: dict, limit: int = 15) -> list:
 
 
 async def _post_results(client: discord.Client, week_id: str, notes: list = (), extra: list = ()) -> bool:
-    """Posts the week's results and standings to the announcement channel."""
-    channel = await get_text_channel(client, "announcement_channel_id")
-    if channel is None:
-        return False
-
+    """Posts the week's results and standings to the announcement channel. False if that didn't work."""
     week = await storage.aio.get_week(week_id)
     scores = await storage.aio.list_scores(week_id)
     totals, names = season_totals(scores)
@@ -100,16 +98,32 @@ async def _post_results(client: discord.Client, week_id: str, notes: list = (), 
         rule = season_rules.get_rule(await storage.aio.get_season_rule())
         sections.append((rule.name, [row(f"**{esc(label)}**", text) for label, text in notes]))
     sections.extend(extra)
-    await channel.send(content=greeting, embed=style.embed(title, *sections, ("Leaderboard", board)))
+    sections.append(("Leaderboard", board))
+    posts = [style.embed(title, *sections)]
+    if len(posts[0].description) > style.DESCRIPTION_LIMIT:      # long titles: one post per section instead
+        posts = [style.embed(title, section) for section in sections]
+    messages = [{"embed": post} for post in posts]
+    messages[0]["content"] = greeting
 
     all_scores = await storage.aio.list_scores()
     if len({s["week_id"] for s in all_scores}) > 1:
         season, season_names = season_totals(all_scores)
-        await channel.send(embed=style.embed("Season standings", (None, _leaderboard_lines(season, season_names))))
-    return True
+        messages.append({"embed": style.embed("Season standings", (None, _leaderboard_lines(season, season_names)))})
+    return await announce(client, *messages)
 
 
 # ---- result entry --------------------------------------------------------------------------------------
+
+def _dependent_week(week_id: str):
+    """The id of an already scored week whose points were worked out against this week's chart (an Ups and Downs week
+    right after it), or None."""
+    weeks = storage.list_weeks()
+    for earlier, later in zip(weeks, weeks[1:]):
+        if (earlier["week_id"] == week_id and event_types.get(later["type"]).uses_previous_chart
+                and storage.week_has_results(later)):
+            return later["week_id"]
+    return None
+
 
 async def _finish_results(
     interaction: discord.Interaction, week_id: str, actual: list, from_command: bool = False, summary: str = ""
@@ -130,18 +144,26 @@ async def _finish_results(
         return
 
     await acknowledge(interaction, "Scoring...", from_command)
-    await storage.aio.save_result(week_id, actual)
-    await storage.aio.set_week_locked(week_id, True)
+    async with interaction.client.picks_lock:          # picks already being saved are counted, later ones refused
+        before = await storage.aio.get_results(week_id)
+        await storage.aio.save_result(week_id, actual)
+        await storage.aio.set_week_locked(week_id, True)
     scored, notes, extra = await asyncio.to_thread(_score_week, week_id, actual)
     posted = await _post_results(interaction.client, week_id, notes, extra)
-    backup_problem = await backup.try_backup(interaction.client, f"{week_id} scored")
+    backup_problem = await backup.try_backup(interaction.client, f"{style.week_label(week_id)} scored")
 
     lines = [f"Results saved and **{scored}** prediction(s) scored for {style.week_label(week_id)}.{summary}"]
     empty = actual.count("")
     if empty:
         lines.append(f"{empty} chart spot(s) were left empty, so nobody can score on them. Run `/end-week` again to fill them in.")
+    later = await asyncio.to_thread(_dependent_week, week_id) if before not in (None, actual) else None
+    if later:
+        lines.append(
+            f"{style.week_label(later)} was scored against this chart: run `/end-week week:{later}` and save it "
+            "again to re-score it."
+        )
     if not posted:
-        lines.append("I couldn't post to the announcement channel. Check `/setup` and my permissions.")
+        lines.append(NOT_POSTED)
     if backup_problem:
         lines.append(f"The backup after scoring didn't go through: {backup_problem}")
     await reply(interaction, "\n".join(lines))
@@ -166,12 +188,18 @@ def _multiplier_text(multipliers: dict, exact: int, partial: int) -> str:
     )
 
 
+def _weighted_ranks(rules: dict) -> set:
+    """Ranks that pay something other than the week's usual points (what most ranks pay).
+    shortcut: with six or more weighted ranks the "usual" pair is a weighted one; store the multipliers if that matters."""
+    if not rules:
+        return set()
+    usual = Counter(rules.values()).most_common(1)[0][0]
+    return {rank for rank, pair in rules.items() if pair != usual}
+
+
 # ---- commands ---------------------------------------------------------------------------------------------
 
 async def _post_final_standings(client: discord.Client) -> bool:
-    channel = await get_text_channel(client, "announcement_channel_id")
-    if channel is None:
-        return False
     scores = await storage.aio.list_scores()
     totals, names = season_totals(scores)
     rows = ranking(totals)
@@ -183,15 +211,13 @@ async def _post_final_standings(client: discord.Client) -> bool:
         lead = f"Champions: {', '.join(champions)} with {top} pts each"
     lines = [row(rank, f"**{esc(names[uid])}** — {pts(points)}") for rank, uid, points in rows]
     events = len({s["week_id"] for s in scores})
-    await send_paged(
-        channel,
+    return await announce(client, *paged_messages(
         "Season complete: final standings",
         lines,
         subheading=lead,
         footer=f"{events} event(s) scored, {len(rows)} player(s)",
         content="Hello everyone! That's a wrap on the season. Here are the **final standings**!",
-    )
-    return True
+    ))
 
 
 async def template_autocomplete(interaction: discord.Interaction, current: str):
@@ -272,30 +298,28 @@ class Weeks(commands.Cog):
             week_id, week_type, note, exact_points, partial_points, multipliers=multipliers
         )
 
-        channel = await get_text_channel(interaction.client, "announcement_channel_id")
-        if channel is not None:
-            lines = [
-                row("Type", event.name),
-                row("Scoring", f"{pts(exact_points)} for an exact spot, {pts(partial_points)} if it's on the chart elsewhere"),
-            ]
-            if multipliers:
-                lines.append(row("Points by rank", _multiplier_text(multipliers, exact_points, partial_points)))
-            rule = season_rules.get_rule(await storage.aio.get_season_rule())
-            if not season_rules.is_standard(rule):
-                lines.append(row("Season rule", rule.name))
-            label = style.week_label(week_id)
-            greeting = f"Hello everyone! **{label}** predictions are open!"
-            how = "Use /pick to submit your ranked top 10, with titles from /anime-list."
-            sections = [(how, lines)]
-            if event.announce is not None:
-                how_override, more_lines, more_sections = await asyncio.to_thread(event.announce, week_id)
-                sections[0] = (how_override or how, lines + more_lines)
-                sections.extend(more_sections)
-            await channel.send(
-                content=f"{greeting}\n{esc(note)}" if note else greeting,      # the note sits above the embed
-                embed=style.embed(f"{label} predictions are open", *sections),
-                allowed_mentions=discord.AllowedMentions.none(),                # a host's note never pings anyone
-            )
+        lines = [
+            row("Type", event.name),
+            row("Scoring", f"{pts(exact_points)} for an exact spot, {pts(partial_points)} if it's on the chart elsewhere"),
+        ]
+        if multipliers:
+            lines.append(row("Points by rank", _multiplier_text(multipliers, exact_points, partial_points)))
+        rule = season_rules.get_rule(await storage.aio.get_season_rule())
+        if not season_rules.is_standard(rule):
+            lines.append(row("Season rule", rule.name))
+        label = style.week_label(week_id)
+        greeting = f"Hello everyone! **{label}** predictions are open!"
+        how = "Use /pick to submit your ranked top 10, with titles from /anime-list."
+        sections = [(how, lines)]
+        if event.announce is not None:
+            how_override, more_lines, more_sections = await asyncio.to_thread(event.announce, week_id)
+            sections[0] = (how_override or how, lines + more_lines)
+            sections.extend(more_sections)
+        posted = await announce(interaction.client, {
+            "content": f"{greeting}\n{esc(note)}" if note else greeting,      # the note sits above the embed
+            "embed": style.embed(f"{label} predictions are open", *sections),
+            "allowed_mentions": discord.AllowedMentions.none(),                # a host's note never pings anyone
+        })
 
         text = f"Started **{style.week_label(week_id)}** ({event.name}): {exact_points} pts exact / {partial_points} pts wrong spot."
         if multipliers:
@@ -303,8 +327,8 @@ class Weeks(commands.Cog):
         if save_as:
             text += f" Template **{save_as.strip()}** {'updated' if replaced else 'saved'}"
             text += " (only the two base numbers, not the rank multipliers)." if multipliers else "."
-        if channel is None:
-            text += "\nI couldn't post the announcement. Check `/setup` and my permissions."
+        if not posted:
+            text += "\n" + NOT_POSTED
         await reply(interaction, text + reminder)
 
     @app_commands.command(name="event-template", description="Start a new week using a saved scoring template")
@@ -395,13 +419,15 @@ class Weeks(commands.Cog):
         if errors:
             await reply(interaction, "Nothing was changed:\n" + "\n".join(f"- {e}" for e in errors))
             return
-        was_flat = len({v for v in (await storage.aio.get_rules(week_id)).values()}) <= 1
+        before = _weighted_ranks(await storage.aio.get_rules(week_id))
         await storage.aio.set_week_points(week_id, exact_points, partial_points, multipliers=multipliers)
+        lost = sorted(before - _weighted_ranks(await storage.aio.get_rules(week_id)))
         text = f"**{style.week_label(week_id)}** now scores {exact_points} pts exact / {partial_points} pts wrong spot."
         if multipliers:
             text += " " + _multiplier_text(multipliers, exact_points, partial_points) + "."
-        elif not was_flat:
-            text += " Its rank multipliers were reset; pass `rank_multipliers` to set them again."
+        if lost:
+            ranks = ", ".join(str(rank) for rank in lost)
+            text += f" Its rank multipliers were reset for rank {ranks}; pass `rank_multipliers` to set them again."
         if await storage.aio.week_has_results(wk):
             text += " Results are already in, so run `/end-week` to re-score everyone."
         await reply(interaction, text)
@@ -432,18 +458,16 @@ class Weeks(commands.Cog):
             await reply(interaction, f"**{style.week_label(week['week_id'])}** is already locked.")
             return
         await interaction.response.defer(ephemeral=True)
-        await storage.aio.set_week_locked(week["week_id"], True)
-        count = await storage.aio.count_submissions(week)
+        async with interaction.client.picks_lock:      # waits for picks already being saved, so they're counted
+            await storage.aio.set_week_locked(week["week_id"], True)
+            count = await storage.aio.count_submissions(week)
 
-        channel = await get_text_channel(interaction.client, "announcement_channel_id")
-        if channel is not None:
-            await channel.send(
-                embed=style.embed(
-                    f"{style.week_label(week['week_id'])} is locked",
-                    ("Predictions are closed.", [row("Submissions", count)]),
-                )
-            )
-        await reply(interaction, f"Locked **{style.week_label(week['week_id'])}** with {count} submission(s).")
+        posted = await announce(interaction.client, {"embed": style.embed(
+            f"{style.week_label(week['week_id'])} is locked",
+            ("Predictions are closed.", [row("Submissions", count)]),
+        )})
+        text = f"Locked **{style.week_label(week['week_id'])}** with {count} submission(s)."
+        await reply(interaction, text if posted else f"{text}\n{NOT_POSTED}")
 
     @app_commands.command(name="unlock", description="Reopen predictions for the active event (undo a /lock)")
     @is_admin()
@@ -460,11 +484,11 @@ class Weeks(commands.Cog):
         extra = ""
         if await storage.aio.week_has_results(week):
             extra = " Results were already entered, so re-run `/end-week` after any changes to re-score."
-        channel = await get_text_channel(interaction.client, "announcement_channel_id")
-        if channel is not None:
-            await channel.send(
-                embed=style.embed(f"{style.week_label(week['week_id'])} is open again", ("You can /pick again until the next lock.", None))
-            )
+        posted = await announce(interaction.client, {"embed": style.embed(
+            f"{style.week_label(week['week_id'])} is open again", ("You can /pick again until the next lock.", None)
+        )})
+        if not posted:
+            extra += f"\n{NOT_POSTED}"
         await reply(interaction, f"Reopened **{style.week_label(week['week_id'])}**.{extra}")
 
     @app_commands.command(
@@ -553,8 +577,8 @@ class Weeks(commands.Cog):
         if unscored:
             view = ConfirmView(interaction.user.id, "End the season anyway")
             await interaction.response.send_message(
-                f"{', '.join(unscored)} haven't been scored, so their points won't count in the final standings "
-                "(open ones will be locked). End the season anyway?",
+                f"Not scored yet: {', '.join(style.week_label(w) for w in unscored)}. Their points won't count in the "
+                "final standings (open ones will be locked). End the season anyway?",
                 view=view,
                 ephemeral=True,
             )
@@ -566,16 +590,17 @@ class Weeks(commands.Cog):
         else:
             await interaction.response.defer(ephemeral=True)
 
-        for w in weeks:
-            if not storage.week_is_locked(w):
-                await storage.aio.set_week_locked(w["week_id"], True)
-        await storage.aio.mark_season_ended()
+        async with interaction.client.picks_lock:
+            for w in weeks:
+                if not storage.week_is_locked(w):
+                    await storage.aio.set_week_locked(w["week_id"], True)
+            await storage.aio.mark_season_ended()
         posted = await _post_final_standings(interaction.client)
         backup_problem = await backup.try_backup(interaction.client, "season end", keep=True)
 
         text = "The season is over and the final standings are posted. Run `/reset` when you're ready for the next one."
         if not posted:
-            text = "The season is marked as over, but I couldn't post to the announcement channel. Check `/setup` and my permissions."
+            text = f"The season is marked as over, but {NOT_POSTED}"
         text += " A backup of the final state was saved." if backup_problem is None else f" The final backup didn't go through: {backup_problem}"
         if confirmed_flow:
             await interaction.edit_original_response(content=text, view=None)

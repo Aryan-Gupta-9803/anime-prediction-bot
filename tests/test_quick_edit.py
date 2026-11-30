@@ -5,6 +5,7 @@ import pytest
 
 import storage
 from conftest import RESULTS, TITLES
+from fakes import leftover_ballot
 from validation import CLEAR, merge_rank_edits, validate_slots
 
 ALL_FIELDS = 10
@@ -183,7 +184,7 @@ def test_bare_pick_shows_current_picks_and_how_the_fields_work_and_leftover_ball
         assert all(f"{n} :: {t}" in guide for n, t in enumerate(RESULTS, 1)) and "haven't picked" not in guide
 
         await env.weeks.lock.callback(env.weeks, env.inter(env.admin))
-        storage.create_ballot_event("week-2", "", [("Anime", 10)])      # left over from before ballots were removed
+        leftover_ballot("week-2")      # from before ballots were removed
         for fields in ((), ("Bleach",)):
             out = env.inter(env.alice)
             await env.user_cog.pick.callback(env.user_cog, out, *fields)
