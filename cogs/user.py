@@ -3,7 +3,6 @@ import json
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.utils import escape_markdown as esc
 
 import event_types
 import pick_fields
@@ -21,7 +20,7 @@ from common import (
 )
 import style
 from style import pts, row
-from textutil import clip
+from textutil import clip, esc
 from validation import merge_rank_edits
 
 REJECTED = "Submission rejected, nothing was saved (any earlier pick of yours is unchanged):"

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import signal
+import time
 
 import discord
 from discord import app_commands
@@ -12,6 +13,8 @@ from common import reply
 from config import DISCORD_TOKEN, GUILD_ID
 
 log = logging.getLogger("predictionbot")
+
+BLOCKED_RETRY_SECONDS = 600
 
 EXTENSIONS = ["cogs.season", "cogs.weeks", "cogs.user", "cogs.help", "cogs.backups", "cogs.heartbeat"]
 
@@ -119,7 +122,17 @@ class PredictionBot(commands.Bot):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    PredictionBot().run(DISCORD_TOKEN, log_handler=None)
+    while True:
+        try:
+            PredictionBot().run(DISCORD_TOKEN, log_handler=None)
+            return
+        except discord.HTTPException as e:
+            if e.status != 429:
+                raise
+        # A shared host's address can be refused for a while. Quitting would leave the bot off until someone noticed.
+        log.warning("Discord is refusing this server for now (error 429). Trying again in %d minutes; leave it running.",
+                    BLOCKED_RETRY_SECONDS // 60)
+        time.sleep(BLOCKED_RETRY_SECONDS)
 
 
 if __name__ == "__main__":

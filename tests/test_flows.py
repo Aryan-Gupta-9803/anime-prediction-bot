@@ -21,21 +21,24 @@ def run(coro):
 # ---- permissions --------------------------------------------------------------------------------
 
 def test_admin_commands_reject_regular_members_and_accept_hosts(env):
-    admin_only = [env.season.setup_channels, env.season.start, env.season.reset, env.weeks.new_event,
-                  env.weeks.lock, env.weeks.end_week, env.help.help_admin,
-                  env.weeks.set_points, env.backups.backup_now, env.backups.restore, env.backups.export,
-                  env.weeks.end_season, env.season.season_rule]
+    from bot import EXTENSIONS
     from fakes import FakeUser
+    cogs = [env.season, env.weeks, env.user_cog, env.help, env.backups, env.heartbeat]
+    assert {type(c).__module__ for c in cogs} == set(EXTENSIONS), "a new part of the bot must be checked here too"
+    anyone = {"pick", "my-score", "leaderboard", "anime-list", "help"}
+    commands_ = [cmd for cog in cogs for cmd in cog.get_app_commands()]
+    assert anyone < {c.name for c in commands_}
     host_by_role = FakeUser("roleman", roles=["Event Host"])
-    for cmd in admin_only:
-        assert cmd.checks, f"{cmd.name} has no admin check"
+    for cmd in commands_:
+        if cmd.name in anyone:
+            assert not cmd.checks, cmd.name
+            continue
+        assert cmd.checks, f"/{cmd.name} has no host check"
         for check in cmd.checks:
             assert check(env.inter(env.admin)) is True
             assert check(env.inter(host_by_role)) is True
             with pytest.raises(NotAdmin):
                 check(env.inter(env.alice))
-    for cmd in (env.user_cog.pick, env.user_cog.leaderboard, env.user_cog.my_score, env.help.help_cmd):
-        assert not cmd.checks
 
 
 # ---- ranked flow ----------------------------------------------------------------------------------
@@ -388,8 +391,8 @@ def test_commands_and_modals_respect_discord_limits(env):
         from forms import RankedForm, SlotModal
         big = "x" * 9000
         title100 = "T" * 100
-        picks = RankedForm(noun="Rank", prefill=[title100] * 10, source_note="copied from week-12", reject_prefix="", finish=None)
-        chart = RankedForm(noun="Rank", prefill=[title100] * 10, source_note="saved results", reject_prefix="", finish=None)
+        picks = RankedForm(prefill=[title100] * 10, source_note="copied from week-12", reject_prefix="", finish=None)
+        chart = RankedForm(prefill=[title100] * 10, source_note="saved results", reject_prefix="", finish=None)
         modals = [season.StartModal(), SlotModal(picks, 1), SlotModal(picks, 2),
                   SlotModal(chart, 1), SlotModal(chart, 2)]
         for m in modals:

@@ -5,8 +5,8 @@ from datetime import datetime
 import discord
 
 import santa_db as db
-from pretend_discord import FORUM, HUB, OTHER_CHANNEL, TEST_FORUM, buttons, text_of
-from test_santa_flow import ACCEPT, CODENAMES, SEEN, run
+from pretend_discord import FORUM, HUB, OTHER_CHANNEL, TEST_FORUM, WELCOME, File, buttons, text_of
+from test_santa_flow import ALIASES, DM_GIFT, RATE, run
 
 ADMIN = "santa:admin:"
 
@@ -24,6 +24,18 @@ def channels(e):
     return e.store.get("hub_channel_id"), e.store.get("forum_id")
 
 
+def the_test_channels(e):
+    return e.open_hub(e.discord.test_channel, e.discord.test_forum, e.discord.test_channel)
+
+
+async def restore(e, file=None, confirm=True):
+    options = {"file": file} if file else {}
+    reply = await e.command("santa-restore", **options)
+    if confirm and reply.asks_to_confirm:
+        await e.discord.press(e.owner, reply, "Restore this backup")
+    return reply
+
+
 def hub_in(e, channel_id):
     return e.discord.messages[channel_id][int(e.store.get("hub_message_id"))]
 
@@ -32,22 +44,23 @@ def hub_in(e, channel_id):
 
 def test_start_uses_the_chosen_channel_and_forum(monkeypatch, tmp_path):
     async def scenario(e):
-        reply = await e.open_hub(e.discord.test_channel, e.discord.test_forum)
+        reply = await the_test_channels(e)
         assert reply.ephemeral and channels(e) == (str(OTHER_CHANNEL), str(TEST_FORUM))
+        assert e.store.get("welcome_id") == str(OTHER_CHANNEL)
         hub = hub_in(e, OTHER_CHANNEL)
         assert e.discord.pins == [int(hub["id"])] and buttons(hub) == ["santa:register"]
         before = len(e.discord.posts)
         for who in e.players:
             form = await e.discord.press(who, hub, "santa:register")
-            await e.discord.submit(who, form, CODENAMES[who.name], "likes", "")
+            await e.discord.submit(who, form, ALIASES[who.name], "", "likes", "")
         assert {c for c, _, _ in e.discord.posts[before:]} == {OTHER_CHANNEL}, "joining messages go there"
         await e.shuffle()
         santa = e.players[0]
         form = await e.discord.press(santa, hub, "santa:gift")
-        await e.discord.submit(santa, form, "A\nB\nC", "", e.players[1])
+        await e.discord.submit(santa, form, "A", "")
         await e.threads()
-        assert [t["parent_id"] for t in e.discord.threads.values()] == [str(TEST_FORUM)]
-        assert HUB not in {c for c, _, _ in e.discord.posts}, "the real channel never hears about the test"
+        assert [t["parent_id"] for t in e.discord.threads.values()] == [str(TEST_FORUM)] * 4
+        assert not {HUB, WELCOME} & {c for c, _, _ in e.discord.posts}, "the real channels never hear about the test"
 
     run(monkeypatch, tmp_path, scenario)
 
@@ -60,6 +73,9 @@ def test_start_refuses_channels_the_bot_cannot_use(monkeypatch, tmp_path):
         assert "send messages in threads" in forum.text and forum.ephemeral
         hub = await e.open_hub(e.discord.test_channel, e.discord.test_forum)
         assert "embed links" in hub.text
+        e.discord.deny(WELCOME, send_messages=True)
+        welcome = await e.open_hub(forum=e.discord.test_forum)
+        assert "<#%d>" % WELCOME in welcome.text and "send messages" in welcome.text
         assert channels(e) == ("", "") and not e.discord.posts
         assert "santa-start" in (await e.command("santa-admin")).text
 
@@ -68,18 +84,18 @@ def test_start_refuses_channels_the_bot_cannot_use(monkeypatch, tmp_path):
 
 def test_a_rehearsal_is_reset_and_the_real_event_starts_elsewhere(monkeypatch, tmp_path):
     async def scenario(e):
-        await e.open_hub(e.discord.test_channel, e.discord.test_forum)
+        await the_test_channels(e)
         test_hub = hub_in(e, OTHER_CHANNEL)
         remembered = {**test_hub}
         form = await e.discord.press(e.players[0], test_hub, "santa:register")
-        await e.discord.submit(e.players[0], form, "Test Elf", "likes", "")
+        await e.discord.submit(e.players[0], form, "Test Elf", "", "likes", "")
         ask = await e.ask("Reset")
         await e.discord.press(e.owner, ask, "Erase the event")
         assert not buttons(test_hub) and channels(e) == ("", "")
 
         await e.signed_up()
         assert channels(e) == (str(HUB), str(FORUM))
-        assert [p["codename"] for p in e.store.people()] == list(CODENAMES.values()), "nothing carried over"
+        assert [p["codename"] for p in e.store.people()] == list(ALIASES.values()), "nothing carried over"
         old = await e.discord.press(e.players[0], remembered, "santa:register")
         assert old.kind == "reply" and "no longer in use" in old.text
 
@@ -104,8 +120,9 @@ def test_moving_a_running_event_asks_first(monkeypatch, tmp_path):
         assert "no longer in use" in old.text
 
         current = hub_in(e, OTHER_CHANNEL)
-        again = await e.open_hub(e.discord.test_channel, e.discord.test_forum)
+        again = await the_test_channels(e)
         assert "Posted the hub" in again.text, "re-posting in the same channels needs no question"
+        assert e.store.get("welcome_id") == str(OTHER_CHANNEL), "the welcome channel can change without a question"
         assert hub_in(e, OTHER_CHANNEL) is not current and not buttons(current)
 
     run(monkeypatch, tmp_path, scenario)
@@ -146,7 +163,7 @@ def test_signing_up_checks_dms_and_says_when_they_are_closed(monkeypatch, tmp_pa
     run(monkeypatch, tmp_path, scenario)
 
 
-def test_each_santa_is_dmed_their_match_and_nothing_more(monkeypatch, tmp_path):
+def test_each_santa_is_dmed_who_they_gift_and_nobody_else(monkeypatch, tmp_path):
     async def scenario(e):
         await e.signed_up()
         deaf = e.players[3]
@@ -156,72 +173,69 @@ def test_each_santa_is_dmed_their_match_and_nothing_more(monkeypatch, tmp_path):
         assert f"Couldn't DM: {deaf.name}" in reply.text and e.store.phase() == db.GIFTING
         for santa in e.players[:3]:
             (message,) = dms(e, santa, counts[santa.id])
-            recipient = e.recipient_of(santa)
-            assert CODENAMES[recipient.name] in message and e.store.person(recipient.id)["likes"] in message
-            assert recipient.name not in message and str(recipient.id) not in message
+            receiver = e.recipient_of(santa)
+            assert receiver.name in message and e.store.person(receiver.id)["likes"] in message
+            others = [p for p in e.players if p not in (santa, receiver)]
+            assert not [p for p in others if p.name in message or str(p.id) in message]
+        view = await e.discord.press(deaf, e.hub, "santa:match")
+        assert e.recipient_of(deaf).name in view.text, "closed DMs don't stop anyone"
 
     run(monkeypatch, tmp_path, scenario)
 
 
-def test_santas_hear_by_dm_when_their_picks_go_up_and_when_all_are_seen(monkeypatch, tmp_path):
+def test_santas_hear_by_dm_when_their_gift_goes_up(monkeypatch, tmp_path):
     async def scenario(e):
         await e.matched()
         santa = e.players[0]
-        recipient = e.recipient_of(santa)
+        receiver = e.recipient_of(santa)
         await e.send_gift(santa)
         counts = {p.id: len(dms(e, p)) for p in e.players}
         await e.threads()
         (live,) = dms(e, santa, counts[santa.id])
-        thread = e.store.person(recipient.id)["thread_id"]
-        assert recipient.name in live and f"<#{thread}>" in live and "react" in live
+        thread = e.store.person(receiver.id)["thread_id"]
+        assert receiver.name in live and f"<#{thread}>" in live and "react" in live
         assert all(len(dms(e, p)) == counts[p.id] for p in e.players if p is not santa)
-
-        (card,) = e.thread(recipient)
-        await e.discord.press(recipient, card, SEEN)
-        await e.discord.press(recipient, card, SEEN)
-        assert len(dms(e, santa)) == counts[santa.id] + 1, "only once all are seen"
-        await e.discord.press(recipient, card, SEEN)
-        seen = dms(e, santa)[-1]
-        assert "seen all" in seen and "Submit Gift" in seen and len(dms(e, santa)) == counts[santa.id] + 2
 
     run(monkeypatch, tmp_path, scenario)
 
 
-def test_closed_dms_never_stop_posting_or_rerolls(monkeypatch, tmp_path):
+def test_closed_dms_never_stop_posting_or_rating(monkeypatch, tmp_path):
     async def scenario(e):
         await e.matched()
         santa = e.players[0]
-        recipient = e.recipient_of(santa)
+        receiver = e.recipient_of(santa)
         await e.send_gift(santa)
-        e.discord.closed_for.add(santa.id)
+        e.discord.closed_for.update({santa.id, receiver.id})
         ask = await e.threads()
         assert "Posted 1 of 1" in ask.text and f"Couldn't DM: {santa.name}" in ask.text
-        (card,) = e.thread(recipient)
-        for _ in range(3):
-            reply = await e.discord.press(recipient, card, SEEN)
-            assert reply.kind == "update"
+        (card,) = e.thread(receiver)
+        assert (await e.rate(receiver, card, 10)).kind == "update"
         assert e.store.unreachable()[0]["user_id"] == santa.id
 
     run(monkeypatch, tmp_path, scenario)
 
 
-def test_remind_nudges_only_santas_who_owe_picks(monkeypatch, tmp_path):
+def test_remind_nudges_santas_who_owe_a_gift_and_receivers_who_havent_rated(monkeypatch, tmp_path):
     async def scenario(e):
         await e.matched()
-        done, owes_new, never = e.players[0], e.players[1], e.players[2:]
-        await e.send_gift(done)
-        await e.send_gift(owes_new)
+        a, b, c, d = e.players
+        for santa in (a, b):
+            await e.send_gift(santa)
         await e.threads()
-        recipient = e.recipient_of(owes_new)
-        (card,) = e.thread(recipient)
-        for _ in range(3):
-            await e.discord.press(recipient, card, SEEN)
+        rated, unrated = e.recipient_of(a), e.recipient_of(b)
+        await e.rate(rated, e.thread(rated)[0], 5)
         counts = {p.id: len(dms(e, p)) for p in e.players}
         panel = await e.command("santa-admin")
         await e.discord.press(e.owner, panel, "Remind")
-        assert "Reminded 3" in panel.text
-        assert len(dms(e, done)) == counts[done.id]
-        assert "new ones" in dms(e, owes_new)[-1] and all("Submit Gift" in dms(e, p)[-1] for p in never)
+        owing = {c, d, unrated}
+        assert f"Reminded {len(owing)}" in panel.text
+        for who in e.players:
+            sent = dms(e, who, counts[who.id])
+            assert len(sent) == (1 if who in owing else 0), who.name
+            if who in (c, d):
+                assert e.recipient_of(who).name in sent[0] and "Send Gift" in sent[0]
+            if who is unrated:
+                assert "rated" in sent[0] and f"<#{e.store.person(who.id)['thread_id']}>" in sent[0]
 
     run(monkeypatch, tmp_path, scenario)
 
@@ -287,7 +301,7 @@ def test_a_whole_event_run_from_the_command_center(monkeypatch, tmp_path):
         await e.signed_up()
         extra = e.discord.person("Extra")
         form = await e.discord.press(extra, e.hub, "santa:register")
-        await e.discord.submit(extra, form, "Spare Elf", "likes", "")
+        await e.discord.submit(extra, form, "Spare Elf", "", "likes", "")
         panel = await e.command("santa-admin")
         await e.discord.choose(e.owner, panel, ADMIN + "remove", extra)
         assert "Removed" in panel.text and e.store.person(extra.id) is None and "Signed up: **4**" in panel.text
@@ -310,15 +324,13 @@ def test_a_whole_event_run_from_the_command_center(monkeypatch, tmp_path):
         await e.discord.press(e.owner, panel, "Cancel Time")
         assert e.store.get("deliver_at") == "" and "Cancelled" in panel.text
 
-        await e.discord.press(e.owner, panel, "Post Now")
-        assert "Nothing is waiting" in panel.text and not e.discord.thread_names
         for who in e.players[:2]:
             await e.send_gift(who)
         await e.discord.press(e.owner, panel, "Post Now")
         assert all(p.name in panel.text for p in e.players[2:]) and not e.discord.thread_names, "lists who is missing"
         await e.discord.press(e.owner, panel, "Post now")
-        assert len(e.discord.thread_names) == 2 and "Posted 2 of 2" in panel.text
-        assert "Waiting to be posted: **0**" in panel.text
+        assert len(e.discord.thread_names) == 4 and "Posted 2 of 2" in panel.text
+        assert "Waiting to be posted: **0**" in panel.text and "4 of 4" in panel.text and "0 of 2" in panel.text
 
         await e.discord.press(e.owner, panel, "Reveal")
         await e.discord.press(e.owner, panel, "Reveal everything")
@@ -372,8 +384,8 @@ def test_the_command_center_and_hub_work_after_a_restart(monkeypatch, tmp_path):
         assert "Wrapped" in sent.text
         card_owner = e.recipient_of(e.players[0])
         await e.threads()
-        accepted = await e.discord.press(card_owner, e.thread(card_owner)[0], ACCEPT)
-        assert accepted.kind == "update"
+        rated = await e.rate(card_owner, e.thread(card_owner)[0], 4)
+        assert rated.kind == "update"
 
     run(monkeypatch, tmp_path, scenario)
 
@@ -407,7 +419,7 @@ def test_name_suggestions_stay_inside_discords_limit(monkeypatch, tmp_path):
     async def scenario(e):
         await e.open_hub()
         for n in range(40):
-            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 120, f"Codename {n}", "likes", "")
+            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 120, f"Alias {n}", "", "likes", "")
         offered = await e.discord.suggest(e.owner, "santa-remove", "member", "member")
         assert len(offered) == 25 and all(len(c["name"]) <= 100 for c in offered)
 
@@ -471,9 +483,9 @@ def test_a_reveal_that_stops_partway_says_what_is_already_visible(monkeypatch, t
     async def scenario(e):
         await e.open_hub()
         for n in range(80):
-            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 25, f"Codename {n} " + "y" * 18, "likes", "")
+            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 25, f"Alias {n} " + "y" * 18, "", "likes", "")
         e.store.shuffle()
-        e.discord.room[HUB] = 1
+        e.discord.room[HUB] = 1                          # the reveal is longer than one message
         panel = await e.reveal()
         assert "stopped partway" in panel.text and "1 of" in panel.text and "visible" in panel.text
         assert "Nothing was revealed" not in panel.text and e.store.phase() == db.GIFTING
@@ -507,5 +519,138 @@ def test_messages_are_never_sent_twice_by_overlapping_runs(monkeypatch, tmp_path
         results = await asyncio.gather(e.santa.do_check_dms(), e.santa.do_check_dms(), e.santa.do_remind())
         assert "reached 1" in results[0] and all("still being sent" in r for r in results[1:]), results
         assert "Reminded 4" in await e.santa.do_remind(), "free again afterwards"
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+# ---- restoring from a backup -------------------------------------------------------------------------------------------
+
+def pairs(e):
+    return {p["user_id"]: p["recipient_id"] for p in e.store.people()}
+
+
+async def an_event_then_a_reset(e):
+    """A running event with one gift sent and a posting time set, then erased. Returns its matches."""
+    await e.matched()
+    await e.send_gift(e.players[0], "Mushishi")
+    await e.threads("20:00")
+    before = pairs(e)
+    ask = await e.ask("Reset")
+    await e.discord.press(e.owner, ask, "Erase the event")
+    return before
+
+
+def test_restore_uses_the_newest_backup_that_has_sign_ups(monkeypatch, tmp_path):
+    async def scenario(e):
+        before = await an_event_then_a_reset(e)
+        await e.santa.backup("after the reset")                      # newer, and empty
+        other = db.Store(str(tmp_path / "someone-elses.db"))         # a good backup, but not one the bot sent
+        for n in range(1, 8):
+            other.register(n, f"user{n}", f"Elf {n}", "", "likes", "")
+        e.discord.sent_to_bot(e.owner, "santa-backup-99999999-000000.db", other.snapshot())
+        other.close()
+        old_hub = e.discord.messages[HUB]
+        reply = await e.command("santa-restore")
+        assert reply.asks_to_confirm and "4 sign-ups" in reply.text and reply.ephemeral
+        assert not e.store.people(), "asks first"
+        await e.discord.press(e.owner, reply, "Restore this backup")
+        assert "Restored" in reply.text and pairs(e) == before and e.store.phase() == db.GIFTING
+        assert e.store.gift_from(e.players[0].id)["anime"] == "Mushishi"
+        assert e.store.get("deliver_at") == "" and "posting time" in reply.text, "nothing posts by surprise"
+        assert buttons(old_hub[int(e.store.get("hub_message_id"))]) == ["santa:match", "santa:gift"], "its hub is back"
+        sent = await e.send_gift(e.players[1])
+        assert "Wrapped" in sent.text
+        assert db.inspect(e.backups()[-1][2])["people"] == 4, "the newest backup is the restored event again"
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_restore_after_the_server_is_wiped(monkeypatch, tmp_path):
+    async def scenario(e):
+        await e.matched()
+        before = pairs(e)
+        await e.bot.close()
+        (tmp_path / "santa.db").unlink()
+        await e.start()
+        assert not e.store.people()
+        reply = await restore(e)
+        assert "Restored" in reply.text and pairs(e) == before
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_restore_from_an_attached_file_and_a_backup_of_what_was_there(monkeypatch, tmp_path):
+    async def scenario(e):
+        before = await an_event_then_a_reset(e)
+        wanted = next(d for d in e.backups() if "before reset" in d[0])[2]
+        await e.signed_up()
+        await e.register(e.players[0], "Brand New")
+        sent = len(e.backups())
+        reply = await restore(e, File("santa-backup-keep.db", wanted))
+        assert "Restored" in reply.text and pairs(e) == before
+        newer = e.backups()[sent:]
+        assert "before restore" in newer[0][0]
+        copy = tmp_path / "was.db"
+        copy.write_bytes(newer[0][2])
+        assert db.Store(str(copy)).person(e.players[0].id)["codename"] == "Brand New"
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_restore_closes_the_hub_it_replaces(monkeypatch, tmp_path):
+    async def scenario(e):
+        await e.signed_up()
+        saved = e.store.snapshot()
+        first = e.hub
+        ask = await the_test_channels(e)
+        await e.discord.press(e.owner, ask, "Move the event")
+        second = hub_in(e, OTHER_CHANNEL)
+        await restore(e, File("santa-backup-1.db", saved))
+        assert e.hub["id"] == first["id"] and buttons(e.hub) == ["santa:register"]
+        assert not buttons(second) and "moved" in text_of(second)
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_restore_says_when_the_hub_is_gone(monkeypatch, tmp_path):
+    async def scenario(e):
+        await e.signed_up()
+        saved = e.store.snapshot()
+        del e.discord.messages[HUB][int(e.hub["id"])]
+        reply = await restore(e, File("santa-backup-1.db", saved))
+        assert "Restored" in reply.text and "santa-start" in reply.text
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_restore_changes_nothing_unless_it_can_do_it_safely(monkeypatch, tmp_path):
+    async def scenario(e):
+        nothing = await restore(e)
+        assert "found no" in nothing.text.lower()
+        await e.matched()
+        saved, before = e.store.snapshot(), pairs(e)
+        bad = await restore(e, File("notes.db", b"hello" * 100))
+        assert "can't use" in bad.text and not bad.asks_to_confirm and pairs(e) == before
+        huge = await restore(e, File("santa-backup-big.db", b"x" * (9 * 1024 * 1024)))
+        assert "too large" in huge.text
+        cancel = await restore(e, File("santa-backup-1.db", saved), confirm=False)
+        await e.discord.press(e.owner, cancel, "Cancel")
+        assert pairs(e) == before
+        e.discord.closed_dms = True
+        blocked = await restore(e, File("santa-backup-1.db", saved))
+        assert "nothing was changed" in blocked.text.lower() and pairs(e) == before
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_a_restore_waits_for_a_posting_to_finish(monkeypatch, tmp_path):
+    async def scenario(e):
+        await e.matched()
+        saved = e.store.snapshot()
+        await e.everyone_sends()
+        e.discord.slow = True
+        posting, restoring = await asyncio.gather(e.santa.release(), e.santa.do_restore(saved))
+        assert "Posted 4 of 4" in posting and "Restored" in restoring
+        assert not e.store.opened() and all(p["thread_id"] is None for p in e.store.people()), "restored after posting"
 
     run(monkeypatch, tmp_path, scenario)

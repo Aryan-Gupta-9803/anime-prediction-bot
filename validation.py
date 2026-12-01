@@ -23,7 +23,7 @@ def resolve_title(line: str, valid_by_norm: dict):
     return None
 
 
-def validate_slots(entries: list, valid_titles: list, first_pos: int = 1, noun: str = "Rank"):
+def validate_slots(entries: list, valid_titles: list):
     """Validates the text boxes of a ranked form. A box may be left empty, but anything typed must
     be a title on the season list and must not repeat another box.
 
@@ -32,8 +32,7 @@ def validate_slots(entries: list, valid_titles: list, first_pos: int = 1, noun: 
     """
     valid_by_norm = {normalize(t): t for t in valid_titles}
     errors, canonical, seen = [], [], {}
-    for offset, raw in enumerate(entries):
-        pos = first_pos + offset
+    for pos, raw in enumerate(entries, start=1):
         text = raw.strip()
         if not text:
             canonical.append("")
@@ -41,12 +40,12 @@ def validate_slots(entries: list, valid_titles: list, first_pos: int = 1, noun: 
         found = resolve_title(text, valid_by_norm)
         if found is None:
             shown = strip_numbering(text) or text
-            errors.append(f"{noun} #{pos} ('{shown}') isn't on this season's anime list.{_hint(shown, valid_titles)}")
+            errors.append(f"Rank #{pos} ('{shown}') isn't on this season's anime list.{_hint(shown, valid_titles)}")
             canonical.append(shown)
             continue
         n = normalize(found)
         if n in seen:
-            errors.append(f"{noun} #{pos} ('{found}') repeats {noun.lower()} #{seen[n]}.")
+            errors.append(f"Rank #{pos} ('{found}') repeats rank #{seen[n]}.")
         else:
             seen[n] = pos
         canonical.append(found)
@@ -85,7 +84,7 @@ def is_clear(text: str) -> bool:
     return normalize(text) in (normalize(CLEAR), "-")
 
 
-def merge_rank_edits(base: list, given: dict, valid_titles: list, noun: str = "Rank"):
+def merge_rank_edits(base: list, given: dict, valid_titles: list):
     """Applies a quick edit to a member's existing ten ranks.
 
     `base` is what they have now (ten entries, '' for empty); `given` maps a position 1-10 to the text
@@ -97,7 +96,7 @@ def merge_rank_edits(base: list, given: dict, valid_titles: list, noun: str = "R
     entries = [""] * 10
     for pos, text in given.items():
         entries[pos - 1] = "" if is_clear(text) else text
-    errors, explicit = validate_slots(entries, valid_titles, 1, noun)
+    errors, explicit = validate_slots(entries, valid_titles)
     placed = {normalize(t): pos for pos, t in enumerate(explicit, start=1) if t and pos in given}
 
     canonical, notes = [], []
@@ -108,7 +107,7 @@ def merge_rank_edits(base: list, given: dict, valid_titles: list, noun: str = "R
         title = base[pos - 1] if pos <= len(base) else ""
         new_pos = placed.get(normalize(title)) if title else None
         if new_pos is not None:
-            notes.append(f"'{title}' moved from {noun.lower()} #{pos} to #{new_pos}, so #{pos} is now empty.")
+            notes.append(f"'{title}' moved from rank #{pos} to #{new_pos}, so #{pos} is now empty.")
             title = ""
         canonical.append(title)
     return errors, canonical, notes

@@ -1,8 +1,8 @@
 """Everything Secret Santa stores, and every rule about what may happen when. It has its own file (DATA_DIR/santa.db),
 apart from the prediction data: it holds the secret matches, so it never goes to the backup channel.
 
-Sign-ups (blind) -> shuffle -> Santas send picks and guess who the codename is -> the owner posts the picks into one
-forum thread per recipient (the guesses lock) -> reveal.
+Sign-ups (each with a secret alias) -> shuffle (a Santa sees who they gift) -> Santas send one anime -> the owner posts
+it, signed with the alias, into the receiver's forum thread -> receivers rate it and guess their Santa -> reveal.
 
 shortcut: SQLite is called straight from the event loop. Each call takes well under a millisecond for one server's
 event, and it means two button presses can never interleave. Move to a thread if that ever stops being true.
@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import random
+import re
 import sqlite3
 import tempfile
 import unicodedata
@@ -18,25 +19,41 @@ from datetime import datetime, timedelta, timezone
 
 SIGNUP, GIFTING, REVEALED = "signup", "gifting", "revealed"
 MIN_PEOPLE = 3          # with two, each would be gifting the other and there's nothing to guess
-MIN_PICKS, MAX_PICKS = 3, 5
+GUESS_POINTS = 5        # for a receiver who guesses their Santa; a Santa earns the rating their anime was given
+MAX_RATING = 10
 IST = timezone(timedelta(hours=5, minutes=30))      # posting times are typed in India time
 BAD_GUESS = "Guess someone else who has signed up for the exchange."
+BAD_LINK = ("That isn't an AniList or MyAnimeList link. Paste one like `https://anilist.co/user/yourname`, or leave "
+            "the box empty.")
+# A Santa clicks this, so nothing but those two sites gets through: no "@", backslash or space.
+LINK = re.compile(r"(?:https?://)?(?:www\.)?(anilist\.co|myanimelist\.net)(/[A-Za-z0-9_.\-/?=&%#]+)", re.IGNORECASE)
 
+GIFTS = """
+CREATE TABLE IF NOT EXISTS gifts (
+    santa_id INTEGER PRIMARY KEY, anime TEXT NOT NULL, note TEXT NOT NULL,
+    state TEXT NOT NULL,         -- queued (waiting for the owner to post it) -> delivered (in the thread)
+    rating INTEGER);             -- 1 to 10, given by the receiver
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS people (
-    user_id INTEGER PRIMARY KEY, name TEXT NOT NULL, codename TEXT NOT NULL, codename_key TEXT NOT NULL UNIQUE,
-    likes TEXT NOT NULL, dislikes TEXT NOT NULL, recipient_id INTEGER UNIQUE,
-    guess_id INTEGER,            -- who this Santa thinks their recipient's codename belongs to
+    user_id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+    codename TEXT NOT NULL, codename_key TEXT NOT NULL UNIQUE,      -- the alias their gift is signed with
+    likes TEXT NOT NULL, dislikes TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', recipient_id INTEGER UNIQUE,
     santa_guess_id INTEGER,      -- who this member thinks their Santa is
     thread_id INTEGER,           -- the watch thread made for this member
     dm_ok INTEGER);              -- 1: the last DM arrived, 0: their DMs are closed, NULL: not tried
-CREATE TABLE IF NOT EXISTS gifts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, santa_id INTEGER NOT NULL UNIQUE,
-    picks TEXT NOT NULL, note TEXT NOT NULL, state TEXT NOT NULL, current INTEGER NOT NULL DEFAULT 1);
-"""
-# A gift's state: queued (waiting for the owner to post it) -> delivered (in the thread) -> accepted
-#                 or delivered -> exhausted (all seen) -> the Santa sends new picks, which are queued again
+""" + GIFTS
+# everyone, with the gift on its way to them (if any)
+ROSTER = (
+    "SELECT r.user_id AS recipient_id, r.name AS recipient_name, r.thread_id, s.user_id AS santa_id, "
+    "s.codename AS alias, g.anime, g.note, g.state, g.rating FROM people s "
+    "JOIN people r ON r.user_id = s.recipient_id LEFT JOIN gifts g ON g.santa_id = s.user_id "
+)
+
+
+class InvalidBackup(Exception):
+    """A file that can't be restored. The message is written for the owner."""
 
 
 def key(text: str) -> str:
@@ -44,8 +61,84 @@ def key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text or "").casefold().split())
 
 
-def picks_of(gift) -> list:
-    return json.loads(gift["picks"])
+def clean_link(text: str) -> "str | None":
+    """An AniList or MyAnimeList address in one form, '' for an empty box, None for anything else."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    found = LINK.fullmatch(text)
+    return f"https://{found[1].lower()}{found[2]}" if found and len(text) <= 200 else None
+
+
+def points(rows: list) -> dict:
+    """{member: points} from reveal_rows()."""
+    totals = {r["santa_id"]: 0 for r in rows}
+    for r in rows:
+        totals[r["santa_id"]] += r["rating"] or 0
+        if r["santa_guess_id"] == r["santa_id"]:
+            totals[r["recipient_id"]] += GUESS_POINTS
+    return totals
+
+
+def _columns(conn, table: str) -> set:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _upgrade(conn):
+    """Carries the first version's database (three to five picks per gift) over to this one, or leaves it untouched. The
+    pick that was showing is kept, and waits to be posted again so its thread gets the new buttons. A gift whose picks
+    were all seen is dropped: that Santa sends a new one."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("ALTER TABLE people ADD COLUMN link TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE gifts RENAME TO first_gifts")
+        conn.execute(GIFTS)
+        rows = conn.execute("SELECT santa_id, picks, note, state, current FROM first_gifts").fetchall()
+        for santa_id, picks, note, state, current in rows:
+            if state == "exhausted":
+                continue
+            titles = json.loads(picks)
+            conn.execute("INSERT INTO gifts(santa_id, anime, note, state) VALUES (?, ?, ?, 'queued')",
+                         (santa_id, titles[min(current, len(titles)) - 1], note))
+        conn.execute("DROP TABLE first_gifts")
+        conn.commit()
+    except (ValueError, LookupError, TypeError) as e:
+        conn.rollback()
+        raise sqlite3.DatabaseError(f"a saved gift can't be read: {e}") from e
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+@contextlib.contextmanager
+def _opened_backup(data: bytes):
+    """A checked copy of a backup file, in this version's shape. Raises InvalidBackup for anything else."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "backup.db")
+        with open(path, "wb") as f:
+            f.write(data)
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            try:
+                needed = {"user_id", "name", "codename", "codename_key", "likes", "dislikes", "recipient_id",
+                          "santa_guess_id", "thread_id", "dm_ok"}
+                if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise InvalidBackup("the file is damaged")
+                if not (needed <= _columns(conn, "people") and {"key", "value"} <= _columns(conn, "meta")
+                        and "santa_id" in _columns(conn, "gifts")):
+                    raise InvalidBackup("it isn't a Secret Santa backup")
+                if "picks" in _columns(conn, "gifts"):
+                    _upgrade(conn)
+            except sqlite3.Error as e:
+                raise InvalidBackup("it isn't a Secret Santa backup, or it is damaged") from e
+            yield conn
+
+
+def inspect(data: bytes) -> dict:
+    """What a backup holds, without touching anything."""
+    with _opened_backup(data) as conn:
+        phase = conn.execute("SELECT value FROM meta WHERE key = 'phase'").fetchone()
+        return {"people": conn.execute("SELECT count(*) FROM people").fetchone()[0],
+                "phase": phase[0] if phase else SIGNUP}
 
 
 def parse_when(text: str, now: datetime) -> datetime:
@@ -76,8 +169,14 @@ class Store:
         self.path = path
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
+        self.upgraded = "picks" in _columns(self.conn, "gifts")
+        if self.upgraded:               # keep the old file's contents before changing its shape
+            kept = os.path.join(os.path.dirname(os.path.abspath(path)), "santa-before-update.db")
+            with contextlib.closing(sqlite3.connect(kept)) as copy:
+                self.conn.backup(copy)
+            _upgrade(self.conn)
         self.conn.executescript(SCHEMA)
-        self._backed_up = self.conn.total_changes
+        self._backed_up = -1 if self.upgraded else self.conn.total_changes
 
     def close(self):
         self.conn.close()
@@ -102,7 +201,7 @@ class Store:
         return self.get("phase", SIGNUP)
 
     def opened(self) -> bool:
-        """Whether any watch thread has been posted: from then on the threads show who each codename is."""
+        """Whether any watch thread has been posted: from then on the forum can't change."""
         return bool(self.get("opened"))
 
     def mark_open(self):
@@ -117,26 +216,31 @@ class Store:
     def people(self) -> list:
         return self._all("SELECT * FROM people ORDER BY rowid")
 
-    def register(self, user_id: int, name: str, codename: str, likes: str, dislikes: str, username: str = "") -> tuple:
+    def register(self, user_id: int, name: str, codename: str, link: str, likes: str, dislikes: str,
+                 username: str = "") -> tuple:
         """Signs someone up, or edits their entry. Returns (error or None, whether they are new)."""
         if self.phase() != SIGNUP:
             return "Sign-ups are closed: matches are already out.", False
         codename = " ".join(codename.split())
         if len(codename) < 2:
-            return "Pick a codename with at least 2 characters.", False
+            return "Pick an alias with at least 2 characters.", False
         if key(codename) in (key(name), key(username)):
             return "That's your own name, so it wouldn't be secret. Pick something else.", False
+        link = clean_link(link)
+        if link is None:
+            return BAD_LINK, False
         if not likes.strip():
             return "Tell your Santa at least something you like.", False
         if self._one("SELECT 1 FROM people WHERE codename_key = ? AND user_id != ?", key(codename), user_id):
-            return "That codename is taken. Try another one.", False
+            return "That alias is taken. Try another one.", False
         new = self.person(user_id) is None
         with self.conn:
             self.conn.execute(
-                "INSERT INTO people(user_id, name, codename, codename_key, likes, dislikes) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, codename = excluded.codename, "
-                "codename_key = excluded.codename_key, likes = excluded.likes, dislikes = excluded.dislikes",
-                (user_id, name, codename, key(codename), likes.strip(), dislikes.strip()),
+                "INSERT INTO people(user_id, name, codename, codename_key, link, likes, dislikes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, "
+                "codename = excluded.codename, codename_key = excluded.codename_key, link = excluded.link, "
+                "likes = excluded.likes, dislikes = excluded.dislikes",
+                (user_id, name, codename, key(codename), link, likes.strip(), dislikes.strip()),
             )
         return None, new
 
@@ -196,21 +300,11 @@ class Store:
         """The posted gift for this person, or None while there is nothing they may see."""
         return self._one(
             "SELECT g.* FROM gifts g JOIN people s ON s.user_id = g.santa_id "
-            "WHERE s.recipient_id = ? AND g.state != 'queued'", recipient_id
+            "WHERE s.recipient_id = ? AND g.state = 'delivered'", recipient_id
         )
-
-    def recipient_of_gift(self, gift_id: int) -> "int | None":
-        row = self._one(
-            "SELECT s.recipient_id FROM gifts g JOIN people s ON s.user_id = g.santa_id WHERE g.id = ?", gift_id
-        )
-        return row["recipient_id"] if row else None
-
-    def santa_of_gift(self, gift_id: int) -> "int | None":
-        row = self._one("SELECT santa_id FROM gifts WHERE id = ?", gift_id)
-        return row["santa_id"] if row else None
 
     def submit_problem(self, santa_id: int) -> "str | None":
-        """Why this person can't send picks right now, or None if they can."""
+        """Why this person can't send a gift right now, or None if they can."""
         if self.phase() == SIGNUP:
             return "You can send a gift after the shuffle."
         if self.phase() == REVEALED:
@@ -218,40 +312,36 @@ class Store:
         if self.match(santa_id) is None:
             return "You're not part of this exchange."
         gift = self.gift_from(santa_id)
-        if gift and gift["state"] in ("delivered", "accepted"):
-            return "Your picks are already in their thread. You can send new ones if they've seen them all."
+        if gift and gift["state"] == "delivered":
+            return "Your gift is already in their thread."
         return None
 
-    def submit(self, santa_id: int, picks: list, note: str, guess_id: "int | None") -> "str | None":
-        """Saves a Santa's picks (best first) and, until the threads open, their guess at who the codename is."""
+    def submit(self, santa_id: int, anime: str, note: str) -> "str | None":
+        """Saves a Santa's gift, replacing one that hasn't been posted."""
         problem = self.submit_problem(santa_id)
         if problem:
             return problem
-        picks = [p for p in (" ".join(p.split()) for p in picks) if p]
-        if not MIN_PICKS <= len(picks) <= MAX_PICKS:
-            return "Give three to five anime, one per line, best choice first."
-        if len({key(p) for p in picks}) != len(picks):
-            return "Each anime has to be different."
-        if any(len(p) > 100 for p in picks):
-            return "Keep each title to 100 characters."
-        guessing = not self.opened()
-        if guessing and (guess_id == santa_id or guess_id is None or self.person(guess_id) is None):
-            return BAD_GUESS
+        anime = " ".join(anime.split())
+        if not 1 <= len(anime) <= 100:
+            return "Name one anime, in up to 100 characters."
         with self.conn:
-            self.conn.execute("DELETE FROM gifts WHERE santa_id = ?", (santa_id,))     # a new id each time
-            self.conn.execute("INSERT INTO gifts(santa_id, picks, note, state) VALUES (?, ?, ?, 'queued')",
-                              (santa_id, json.dumps(picks), note.strip()))
-            if guessing:
-                self.conn.execute("UPDATE people SET guess_id = ? WHERE user_id = ?", (guess_id, santa_id))
+            self.conn.execute("INSERT OR REPLACE INTO gifts(santa_id, anime, note, state) VALUES (?, ?, ?, 'queued')",
+                              (santa_id, anime, note.strip()))
         return None
 
+    # ---- the threads ---------------------------------------------------------------------------------------------------
+
+    def roster(self) -> list:
+        """Everyone with the gift coming to them, ordered by their name (an order that says nothing about Santas)."""
+        return self._all(ROSTER + "ORDER BY r.name COLLATE NOCASE, r.user_id")
+
+    def incoming(self, recipient_id: int):
+        """One roster() row, or None."""
+        return self._one(ROSTER + "WHERE r.user_id = ?", recipient_id)
+
     def ready(self) -> list:
-        """Gifts waiting to be posted, ordered by the recipient's name (an order that says nothing about Santas)."""
-        return self._all(
-            "SELECT g.*, r.user_id AS recipient_id, r.name AS recipient_name, r.codename, r.thread_id FROM gifts g "
-            "JOIN people s ON s.user_id = g.santa_id JOIN people r ON r.user_id = s.recipient_id "
-            "WHERE g.state = 'queued' ORDER BY r.name COLLATE NOCASE, r.user_id"
-        )
+        """Roster rows whose gift is waiting to be posted."""
+        return [row for row in self.roster() if row["state"] == "queued"]
 
     def missing(self) -> list:
         """Santas who haven't sent anything."""
@@ -260,40 +350,33 @@ class Store:
             "ORDER BY name COLLATE NOCASE"
         )
 
-    def exhausted(self) -> list:
-        """Santas whose picks have all been seen and who haven't sent new ones."""
+    def unrated(self) -> list:
+        """Receivers who have their gift and haven't rated it."""
         return self._all(
-            "SELECT p.* FROM people p JOIN gifts g ON g.santa_id = p.user_id WHERE g.state = 'exhausted' "
-            "ORDER BY p.name COLLATE NOCASE"
+            "SELECT r.* FROM people s JOIN people r ON r.user_id = s.recipient_id JOIN gifts g ON g.santa_id = s.user_id "
+            "WHERE g.state = 'delivered' AND g.rating IS NULL ORDER BY r.name COLLATE NOCASE"
         )
 
-    def posted(self, gift_id: int, recipient_id: int, thread_id: int):
+    def delivered(self, recipient_id: int, thread_id: int):
+        """This person's thread now shows whatever gift was waiting for them."""
         with self.conn:
-            self.conn.execute("UPDATE gifts SET state = 'delivered' WHERE id = ? AND state = 'queued'", (gift_id,))
             self.conn.execute("UPDATE people SET thread_id = ? WHERE user_id = ?", (thread_id, recipient_id))
+            self.conn.execute(
+                "UPDATE gifts SET state = 'delivered' WHERE santa_id IN "
+                "(SELECT user_id FROM people WHERE recipient_id = ?)", (recipient_id,)
+            )
 
-    def _answer(self, recipient_id: int, gift_id: int, pick: int, change: str) -> bool:
-        """Applies the recipient's answer, only if their gift is still showing exactly that pick."""
+    def rate(self, recipient_id: int, rating: int) -> "str | None":
+        if self.phase() == REVEALED:
+            return "The event is over."
+        gift = self.gift_to(recipient_id)
+        if gift is None:
+            return "There's nothing to rate yet."
+        if not 1 <= rating <= MAX_RATING:
+            return f"Rate it from 1 to {MAX_RATING}."
         with self.conn:
-            return self.conn.execute(
-                f"UPDATE gifts SET {change} WHERE id = ? AND current = ? AND state = 'delivered' "
-                "AND santa_id IN (SELECT user_id FROM people WHERE recipient_id = ?)",
-                (gift_id, pick, recipient_id),
-            ).rowcount == 1
-
-    def accept(self, recipient_id: int, gift_id: int, pick: int) -> bool:
-        return self.phase() == GIFTING and self._answer(recipient_id, gift_id, pick, "state = 'accepted'")
-
-    def reroll(self, recipient_id: int, gift_id: int, pick: int) -> "str | None":
-        """'next' (another pick is showing), 'exhausted' (that was the last), or None (an out-of-date button)."""
-        gift = self._one("SELECT * FROM gifts WHERE id = ?", gift_id)
-        if self.phase() != GIFTING or gift is None:
-            return None
-        last = pick >= len(picks_of(gift))
-        change = "state = 'exhausted'" if last else "current = current + 1"
-        if not self._answer(recipient_id, gift_id, pick, change):
-            return None
-        return "exhausted" if last else "next"
+            self.conn.execute("UPDATE gifts SET rating = ? WHERE santa_id = ?", (rating, gift["santa_id"]))
+        return None
 
     # ---- the end -------------------------------------------------------------------------------------------------------
 
@@ -311,11 +394,10 @@ class Store:
 
     def reveal_rows(self) -> list:
         return self._all(
-            "SELECT s.user_id AS santa_id, s.name AS santa, r.user_id AS recipient_id, r.name AS recipient, "
-            "r.codename, r.thread_id, s.guess_id, sg.name AS guess_name, r.santa_guess_id, "
-            "rg.name AS santa_guess_name, g.picks, g.state, g.current "
+            "SELECT s.user_id AS santa_id, s.name AS santa, s.codename AS alias, r.user_id AS recipient_id, "
+            "r.name AS recipient, r.thread_id, r.santa_guess_id, rg.name AS santa_guess_name, g.anime, g.state, g.rating "
             "FROM people s JOIN people r ON r.user_id = s.recipient_id "
-            "LEFT JOIN people sg ON sg.user_id = s.guess_id LEFT JOIN people rg ON rg.user_id = r.santa_guess_id "
+            "LEFT JOIN people rg ON rg.user_id = r.santa_guess_id "
             "LEFT JOIN gifts g ON g.santa_id = s.user_id ORDER BY s.name COLLATE NOCASE"
         )
 
@@ -325,7 +407,7 @@ class Store:
             self.conn.execute("DELETE FROM meta WHERE key = 'deliver_at'")
 
     def reset(self):
-        """Erases the event, its channels included. Gift ids keep counting, so old buttons stay dead."""
+        """Erases the event, its channels included."""
         with self.conn:
             self.conn.execute("DELETE FROM gifts")
             self.conn.execute("DELETE FROM people")
@@ -343,6 +425,12 @@ class Store:
                 return f.read()
         finally:
             os.remove(path)
+
+    def restore(self, data: bytes):
+        """Replaces everything with a backup file. Raises InvalidBackup, changing nothing, if it can't be used."""
+        with _opened_backup(data) as copy:
+            copy.backup(self.conn)
+        self._backed_up = -1                    # whatever came back is backed up again
 
     def dirty(self) -> bool:
         return self.conn.total_changes != self._backed_up

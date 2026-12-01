@@ -102,8 +102,8 @@ class AdminView(discord.ui.View):
     @discord.ui.button(label="Post Now", emoji="📮", style=discord.ButtonStyle.success, custom_id=PREFIX + "post", row=0)
     async def press_post(self, interaction: discord.Interaction, button):
         cog = santa(interaction)
-        if cog.store.phase() != db.GIFTING or not cog.store.ready():
-            await _show(interaction, cog.nothing_to_post())
+        if cog.store.phase() != db.GIFTING:
+            await _show(interaction, "Threads can only be posted after the shuffle and before the reveal.")
             return
         await _confirm_then(interaction, cog.posting_question(), "Post now", cog.release)
 
@@ -129,8 +129,7 @@ class AdminView(discord.ui.View):
         if cog.store.phase() != db.GIFTING:
             await _show(interaction, "There's nothing to reveal.")
             return
-        await _confirm_then(interaction, "This posts **every match** in the announcements channel and the threads, and "
-                                         "ends the event. It can't be undone.", "Reveal everything", cog.do_reveal)
+        await _confirm_then(interaction, cog.reveal_question(), "Reveal everything", cog.do_reveal)
 
     @discord.ui.button(label="Reset", emoji="🗑️", style=discord.ButtonStyle.danger, custom_id=PREFIX + "reset", row=1)
     async def press_reset(self, interaction: discord.Interaction, button):

@@ -115,14 +115,15 @@ class Backups(commands.Cog):
                 await interaction.edit_original_response(content="Timed out. Nothing changed.", view=None)
             return
 
-        try:
-            safety = await backup.post_backup(interaction.client, "before restore", keep=True)
-        except backup.BackupError as e:
-            await interaction.edit_original_response(
-                content=f"I couldn't save a backup of the current data first, so **nothing was changed**. {e}"
-            )
-            return
-        await asyncio.to_thread(storage.restore_snapshot, data)
+        async with interaction.client.picks_lock:      # a pick still being saved lands first, and is in the backup
+            try:
+                safety = await backup.post_backup(interaction.client, "before restore", keep=True)
+            except backup.BackupError as e:
+                await interaction.edit_original_response(
+                    content=f"I couldn't save a backup of the current data first, so **nothing was changed**. {e}"
+                )
+                return
+            await asyncio.to_thread(storage.restore_snapshot, data)
         await interaction.edit_original_response(
             content=(
                 f"Restored from {source}. What was there before is saved in [this backup]({safety.jump_url}). "

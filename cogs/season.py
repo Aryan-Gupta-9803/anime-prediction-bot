@@ -1,7 +1,6 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.utils import escape_markdown as esc
 
 import backup
 import storage
@@ -19,6 +18,7 @@ from common import (
 import season_rules
 import style
 from permissions import is_admin
+from textutil import esc
 from style import row
 from validation import parse_lines
 
@@ -220,14 +220,15 @@ class Season(commands.Cog):
                 await interaction.edit_original_response(content="Timed out. Nothing changed.", view=None)
             return
 
-        try:
-            message = await backup.post_backup(interaction.client, "before reset", keep=True)
-        except backup.BackupError as e:
-            await interaction.edit_original_response(
-                content=f"I couldn't save the backup, so **nothing was cleared**. {e}"
-            )
-            return
-        await storage.aio.reset_season()
+        async with interaction.client.picks_lock:      # a pick still being saved lands first, and is in the backup
+            try:
+                message = await backup.post_backup(interaction.client, "before reset", keep=True)
+            except backup.BackupError as e:
+                await interaction.edit_original_response(
+                    content=f"I couldn't save the backup, so **nothing was cleared**. {e}"
+                )
+                return
+            await storage.aio.reset_season()
         await interaction.edit_original_response(
             content=(
                 f"Done. The old season is saved in [this backup]({message.jump_url}); `/restore` brings it back. "

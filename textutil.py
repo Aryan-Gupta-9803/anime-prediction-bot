@@ -1,6 +1,8 @@
 import re
 import unicodedata
 
+from discord.utils import escape_markdown
+
 _PUNCT = str.maketrans(
     {
         "‘": "'",
@@ -26,6 +28,12 @@ def normalize(text) -> str:
 def strip_numbering(line: str) -> str:
     """'3. Frieren', '3) Frieren', '3 - Frieren' -> 'Frieren'."""
     return _NUMBERING.sub("", line, count=1).strip()
+
+
+def esc(text) -> str:
+    """Typed text made safe to show: no formatting, and no link hidden behind other words. The library on its own only
+    disarms the first such link on a line."""
+    return escape_markdown(str(text)).replace("](", "]\\(")
 
 
 def chunk_lines(lines: list, limit: int = 3800) -> list:

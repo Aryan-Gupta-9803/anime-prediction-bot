@@ -11,6 +11,7 @@ import conftest
 GUILD, BACKUPS = 999000111222333444, conftest.BACKUP_CHANNEL               # what conftest.py configures
 HUB, OTHER_CHANNEL, BOT_ID, HOST_ROLE = 700000000000000001, 700000000000000002, 800000000000000001, 810000000000000001
 FORUM, TEST_FORUM = 700000000000000003, 700000000000000004
+WELCOME = 700000000000000005
 HANDLERS = ("CommandTree-invoker", "discord-ui-view-dispatch", "discord-ui-modal-dispatch", "discord-ui-dynamic-item")
 _counter = [0]
 
@@ -41,6 +42,13 @@ class Channel:
 
     def __init__(self, channel_id, name, kind):
         self.id, self.name, self.type = channel_id, name, kind
+
+
+class File:
+    """A file attached to a command."""
+
+    def __init__(self, filename, data: bytes):
+        self.filename, self.data = filename, data
 
 
 def buttons(message) -> list:
@@ -82,6 +90,8 @@ class PretendDiscord:
         self.posts = []             # everything ever sent to a server channel, in order: (channel id, payload, request body)
         self.dms = {}               # user id -> [(content, filename, bytes)]
         self.dm_channels = {}
+        self.dm_messages = {}       # user id -> [payload], oldest first, whoever wrote them
+        self.files = {}             # attachment url -> bytes
         self.pins = []
         self.replies = {}           # interaction token -> Reply
         self.forbid_channels = set()
@@ -91,8 +101,11 @@ class PretendDiscord:
         self.fail_after = None      # make no more threads once this many exist
         self.slow = False           # let other tasks run while a thread or DM is being sent
         self.hub_channel, self.test_channel = Channel(HUB, "santa", 0), Channel(OTHER_CHANNEL, "other", 0)
+        self.welcome_channel = Channel(WELCOME, "welcome", 0)
         self.forum, self.test_forum = Channel(FORUM, "watch-party", 15), Channel(TEST_FORUM, "test-forum", 15)
         self.closed_for = set()     # people who don't accept DMs
+        self.fail_updates = False   # refuse to redraw a message in answer to a button or form
+        self.forbid_rename = False  # refuse to change a thread
         self.room = {}              # channel id -> how many more messages get through
         self.people = {}
         self.owner = self.person("Owner", staff=True)
@@ -117,6 +130,7 @@ class PretendDiscord:
         self.bot = bot
         await bot._async_setup_hook()
         bot.http.request = self._http
+        bot.http.get_from_cdn = self._download
         bot._connection.user = discord.ClientUser(state=bot._connection, data=BOT_USER)
         bot._connection.application_id = BOT_ID
         perms = str(discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
@@ -125,7 +139,7 @@ class PretendDiscord:
                              "hoist": False, "managed": False, "mentionable": False}
         bot._connection._add_guild_from_data({
             "id": str(GUILD), "name": "server", "owner_id": "1", "roles": [role(GUILD, "@everyone"), role(HOST_ROLE, "Event Host")],
-            "channels": [{"id": str(i), "type": 0, "name": n, "position": 0, "permission_overwrites": []} for i, n in ((HUB, "santa"), (OTHER_CHANNEL, "other"), (BACKUPS, "bot-backups"))] + [
+            "channels": [{"id": str(i), "type": 0, "name": n, "position": 0, "permission_overwrites": []} for i, n in ((HUB, "santa"), (OTHER_CHANNEL, "other"), (BACKUPS, "bot-backups"), (WELCOME, "welcome"))] + [
                 {"id": str(i), "type": 15, "name": n, "position": 3, "permission_overwrites": [], "available_tags": [], "flags": 0}
                 for i, n in ((FORUM, "watch-party"), (TEST_FORUM, "test-forum"))],
             "members": [{"user": BOT_USER, "roles": [], "joined_at": "2026-01-01T00:00:00+00:00", "deaf": False, "mute": False, "flags": 0}],
@@ -141,6 +155,23 @@ class PretendDiscord:
                 "embeds": body.get("embeds") or [], "components": body.get("components") or [], "attachments": [],
                 "timestamp": discord.utils.snowflake_time(mid).isoformat(), "edited_timestamp": None, "tts": False,
                 "mention_everyone": False, "mentions": [], "mention_roles": [], "pinned": False, "type": 0, "flags": body.get("flags", 0)}
+
+    def attachment(self, filename, data: bytes) -> dict:
+        aid = snowflake()
+        url = f"https://cdn.test/{aid}/{filename}"
+        self.files[url] = data
+        return {"id": str(aid), "filename": filename, "size": len(data), "url": url, "proxy_url": url}
+
+    async def _download(self, url):
+        return self.files[url]
+
+    def sent_to_bot(self, who, filename, data: bytes):
+        """Someone DMs the bot a file of their own."""
+        channel = self.dm_channels.setdefault(who.id, snowflake())
+        made = self._message(channel, {"content": "here"})
+        made["author"] = user_payload(who.id, who.name)
+        made["attachments"] = [self.attachment(filename, data)]
+        self.dm_messages.setdefault(who.id, []).append(made)
 
     def _forbidden(self):
         return discord.Forbidden(type("R", (), {"status": 403, "reason": "Forbidden"})(), {"code": 50013, "message": "Missing Permissions"})
@@ -164,6 +195,19 @@ class PretendDiscord:
             channel = self.dm_channels.setdefault(uid, snowflake())
             return {"id": str(channel), "type": 1, "recipients": [user_payload(uid, self.people[uid].name)]}
         channel = int(route.channel_id)
+        if method == "PATCH" and path == "/channels/{channel_id}":
+            if channel not in self.threads:
+                raise _not_found()
+            if self.forbid_rename:
+                raise self._forbidden()
+            metadata = self.threads[channel]["thread_metadata"]
+            if metadata["archived"] and body.get("archived") is not False:      # Discord's rule for archived threads
+                raise discord.HTTPException(type("R", (), {"status": 400, "reason": "Bad Request"})(),
+                                            {"code": 50083, "message": "Thread is archived"})
+            metadata["archived"] = body.pop("archived", metadata["archived"])
+            self.threads[channel].update(body)
+            self.thread_names[channel] = self.threads[channel]["name"]
+            return self.threads[channel]
         if method == "GET" and path == "/channels/{channel_id}":
             if channel not in self.threads:
                 raise _not_found()
@@ -187,8 +231,13 @@ class PretendDiscord:
             return {**self.threads[tid], "message": made}
         dm_owner = next((u for u, c in self.dm_channels.items() if c == channel), None)
         store = self.messages.setdefault(channel, {})
-        if method == "GET" and path == "/channels/{channel_id}/messages":      # looking for a prediction backup
-            return []
+        if method == "GET" and path == "/channels/{channel_id}/messages":
+            if dm_owner is None:                                             # looking for a prediction backup
+                return []
+            params = kw.get("params") or {}
+            history = [m for m in self.dm_messages.get(dm_owner, [])
+                       if int(m["id"]) < int(params.get("before") or 2**63)]
+            return history[::-1][:int(params.get("limit") or 50)]
         if method == "POST" and path == "/channels/{channel_id}/messages":
             if dm_owner is not None:
                 if self.closed_dms or dm_owner in self.closed_for:
@@ -197,13 +246,18 @@ class PretendDiscord:
                     await asyncio.sleep(0.01)
                 sent = [(text_of(body), f.filename, f.fp.read()) for f in files or []]
                 self.dms.setdefault(dm_owner, []).extend(sent or [(text_of(body), None, None)])
-                return self._message(channel, body)
+                made = self._message(channel, body)
+                made["attachments"] = [self.attachment(name, data) for _, name, data in sent]
+                self.dm_messages.setdefault(dm_owner, []).append(made)
+                return made
             if channel in self.forbid_channels or self.room.get(channel) == 0:
                 raise self._forbidden()
             if channel in self.room:
                 self.room[channel] -= 1
             if channel in self.thread_names and channel not in self.threads:
                 raise _not_found()
+            if channel in self.threads:
+                self.threads[channel]["thread_metadata"]["archived"] = False    # a new message reopens a thread
             made = self._message(channel, body)
             made["files_sent"] = [f.filename for f in files or []]
             store[int(made["id"])] = made
@@ -229,6 +283,8 @@ class PretendDiscord:
             if route.path.endswith("/callback"):
                 assert reply.kind is None, "two first responses to one interaction"
                 kind, data = body["type"], body.get("data") or {}
+                if kind == 7 and pretend.fail_updates:
+                    raise pretend._forbidden()
                 reply.kind = {4: "reply", 5: "thinking", 6: "deferred", 7: "update", 8: "choices", 9: "form"}[kind]
                 if kind == 7 and reply.first is None:
                     reply.first = data
@@ -265,12 +321,18 @@ class PretendDiscord:
         iid = snowflake()
         reply = Reply()
         reply.interaction_id, reply.channel_id = iid, channel_id
+        in_dm = channel_id in self.dm_channels.values()
         channel = self.threads.get(channel_id) or {"id": str(channel_id), "type": 0, "guild_id": str(GUILD), "name": "santa",
                                                    "position": 0}
+        if in_dm:
+            channel = {"id": str(channel_id), "type": 1, "recipients": [user_payload(who.id, who.name)]}
         payload = {"id": str(iid), "application_id": str(BOT_ID), "type": kind, "token": f"token-{iid}", "version": 1,
                    "guild_id": str(GUILD), "channel_id": str(channel_id), "channel": channel,
                    "member": who.member(), "data": data, "locale": "en-US", "app_permissions": "117760", "entitlements": [],
                    "authorizing_integration_owners": {}, "context": 0, "attachment_size_limit": 10485760}
+        if in_dm:
+            del payload["guild_id"], payload["member"]
+            payload["user"], payload["context"] = who.member()["user"], 1
         if message is not None:
             payload["message"] = message
             reply.message = message
@@ -279,7 +341,7 @@ class PretendDiscord:
         waited = 0
         while True:      # until the command, button or form handler has finished (not the library's timers)
             running = [t for t in asyncio.all_tasks() if t.get_name().startswith(HANDLERS) and not t.done()]
-            if not running or (kind in (2, 3) and reply.kind in ("reply", "update") and reply.asks_to_confirm):  # waiting for Confirm
+            if not running or (kind in (2, 3) and reply.kind in ("reply", "thinking", "update") and reply.asks_to_confirm):  # waiting for Confirm
                 break
             done, _ = await asyncio.wait(running, timeout=0.01)
             waited = 0 if done else waited + 1
@@ -290,7 +352,11 @@ class PretendDiscord:
     async def command(self, who, name, **options) -> Reply:
         resolved, opts = {}, []
         for key, value in options.items():
-            if isinstance(value, Person):
+            if isinstance(value, File):
+                attached = self.attachment(value.filename, value.data)
+                resolved.setdefault("attachments", {})[attached["id"]] = attached
+                opts.append({"name": key, "type": 11, "value": attached["id"]})
+            elif isinstance(value, Person):
                 resolved.setdefault("users", {})[str(value.id)] = user_payload(value.id, value.name)
                 member = value.member()
                 del member["user"]
@@ -337,8 +403,8 @@ class PretendDiscord:
         return await self._dispatch(who, 3, data, message=message, channel_id=int(message["channel_id"]))
 
     async def submit(self, who, form: Reply, *values) -> Reply:
-        """Fills the boxes of a form in order and sends it: text for a text box, a Person for a member picker. A box not
-        given keeps what it was pre-filled with."""
+        """Fills the boxes of a form in order and sends it: text for a text box, a Person for a member picker, a value for
+        a menu. A box not given keeps what it was pre-filled with."""
         assert form.kind == "form", f"no form was opened: {form.text!r}"
         supplied, resolved = iter(values), {}
 
@@ -352,6 +418,12 @@ class PretendDiscord:
         def fill(c):
             if c.get("type") == 4:
                 return {**c, "value": next(supplied, c.get("value", ""))}
+            if c.get("type") == 3:                      # a menu of choices inside a form
+                given = next(supplied, None)
+                offered = [o["value"] for o in c["options"]]
+                assert given is None or str(given) in offered, f"{given!r} isn't offered: {offered}"
+                chosen = [str(given)] if given is not None else [o["value"] for o in c["options"] if o.get("default")]
+                return {**c, "values": chosen}
             if c.get("type") == 5:
                 given = next(supplied, None)
                 chosen = [pick(given)] if given else [pick(self.people[int(d["id"])]) for d in c.get("default_values", [])]
@@ -372,7 +444,7 @@ def boxes(form: Reply) -> list:
     found = []
 
     def walk(c):
-        if c.get("type") in (4, 5):
+        if c.get("type") in (3, 4, 5):
             found.append(c)
         for child in c.get("components", []):
             walk(child)

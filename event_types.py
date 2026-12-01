@@ -17,13 +17,13 @@ To add an event type: write its hooks, add an EventType to EVENT_TYPES below, an
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from discord.utils import escape_markdown as esc
 
 import scoring
 import storage
 import style
 from pick_fields import PickField, from_stored
 from style import row
+from textutil import esc
 
 
 @dataclass(frozen=True)

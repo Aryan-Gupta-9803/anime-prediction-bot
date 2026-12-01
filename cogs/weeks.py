@@ -4,7 +4,6 @@ from collections import Counter
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.utils import escape_markdown as esc
 
 import backup
 import storage
@@ -27,7 +26,7 @@ import style
 from forms import RankedForm
 from permissions import is_admin
 from style import pts, row
-from textutil import chunk_lines, num
+from textutil import chunk_lines, esc, num
 from validation import merge_rank_edits, parse_rank_multipliers
 
 WEEK_TYPE_CHOICES = [
@@ -445,7 +444,8 @@ class Weeks(commands.Cog):
             if t.get("description"):
                 line += f" ({t['description']})"
             lines.append(line)
-        await reply(interaction, chunk_lines(lines, 1900)[0])
+        for page in chunk_lines(lines, 1900):
+            await reply(interaction, page)
 
     @app_commands.command(name="lock", description="Close predictions for the active event")
     @is_admin()
@@ -475,6 +475,10 @@ class Weeks(commands.Cog):
         week = await storage.aio.get_current_week()
         if week is None:
             await reply(interaction, "There's no active event.")
+            return
+        if await storage.aio.season_ended():
+            await reply(interaction, "The season has ended, so no week can be reopened. `/restore` with an earlier "
+                                     "backup undoes that, or `/reset` starts the next season.")
             return
         if not storage.week_is_locked(week):
             await reply(interaction, f"**{style.week_label(week['week_id'])}** isn't locked.")
@@ -559,7 +563,7 @@ class Weeks(commands.Cog):
             await _finish_results(i, week_id, canonical)
 
         form = RankedForm(
-            noun="Rank", prefill=existing, source_note="saved results", reject_prefix=reject_prefix, finish=finish
+            prefill=existing, source_note="saved results", reject_prefix=reject_prefix, finish=finish
         )
         await form.open_first(interaction)
 

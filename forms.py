@@ -76,8 +76,7 @@ class RankedForm:
     responsible for saving it and answering the user.
     """
 
-    def __init__(self, *, noun: str, prefill: list, source_note: str, reject_prefix: str, finish):
-        self.noun = noun
+    def __init__(self, *, prefill: list, source_note: str, reject_prefix: str, finish):
         self.prefill = (list(prefill) + [""] * 10)[:10]
         self.source_note = source_note
         self.reject_prefix = reject_prefix
@@ -87,12 +86,12 @@ class RankedForm:
         self.first_interaction: "discord.Interaction | None" = None
 
     def label(self, pos: int) -> str:
-        return f"{self.noun} #{pos}" + (" (top of the chart)" if pos == 1 else "")
+        return f"Rank #{pos}" + (" (top of the chart)" if pos == 1 else "")
 
     def modal_title(self, part: int) -> str:
         span = "1-5" if part == 1 else "6-10"
         half = self.prefill[:5] if part == 1 else self.prefill[5:]
-        base = f"{self.noun}s {span}"
+        base = f"Ranks {span}"
         if self.source_note and any(half):
             return f"{base} ({self.source_note})"
         return f"{base} of 10"
@@ -104,7 +103,7 @@ class RankedForm:
         await interaction.response.send_modal(SlotModal(self, 1))
 
     async def part_one_submitted(self, interaction: discord.Interaction, entries: list):
-        errors, canonical = validate_slots(entries, await storage.aio.get_anime_list(), 1, self.noun)
+        errors, canonical = validate_slots(entries, await storage.aio.get_anime_list())
         if errors:
             await reply(interaction, self._rejected(errors))
             return
@@ -114,7 +113,7 @@ class RankedForm:
         tail = f" It currently has {len(keep)} entr{'y' if len(keep) == 1 else 'ies'} in 6-10." if keep else ""
         self.view = ContinueView(self, interaction.user.id)
         await interaction.response.send_message(
-            f"{self.noun}s 1-5 are good:\n{shown}\n\nContinue with 6-10, or save now and keep 6-10 as they are.{tail}",
+            f"Ranks 1-5 are good:\n{shown}\n\nContinue with 6-10, or save now and keep 6-10 as they are.{tail}",
             view=self.view,
             ephemeral=True,
         )
@@ -129,7 +128,7 @@ class RankedForm:
         await self._complete(interaction, self.part_one + self.prefill[5:])
 
     async def _complete(self, interaction: discord.Interaction, entries: list):
-        errors, canonical = validate_slots(entries, await storage.aio.get_anime_list(), 1, self.noun)
+        errors, canonical = validate_slots(entries, await storage.aio.get_anime_list())
         if not errors and not any(canonical):
             errors.append("Every box is empty. Fill in at least one.")
         if errors:
