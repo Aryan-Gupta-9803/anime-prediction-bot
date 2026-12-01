@@ -52,7 +52,7 @@ def test_start_uses_the_chosen_channel_and_forum(monkeypatch, tmp_path):
         before = len(e.discord.posts)
         for who in e.players:
             form = await e.discord.press(who, hub, "santa:register")
-            await e.discord.submit(who, form, ALIASES[who.name], "", "likes", "")
+            await e.discord.submit(who, form, ALIASES[who.name], "", "ten", "likes", "")
         assert {c for c, _, _ in e.discord.posts[before:]} == {OTHER_CHANNEL}, "joining messages go there"
         await e.shuffle()
         santa = e.players[0]
@@ -88,7 +88,7 @@ def test_a_rehearsal_is_reset_and_the_real_event_starts_elsewhere(monkeypatch, t
         test_hub = hub_in(e, OTHER_CHANNEL)
         remembered = {**test_hub}
         form = await e.discord.press(e.players[0], test_hub, "santa:register")
-        await e.discord.submit(e.players[0], form, "Test Elf", "", "likes", "")
+        await e.discord.submit(e.players[0], form, "Test Elf", "", "ten", "likes", "")
         ask = await e.ask("Reset")
         await e.discord.press(e.owner, ask, "Erase the event")
         assert not buttons(test_hub) and channels(e) == ("", "")
@@ -301,7 +301,7 @@ def test_a_whole_event_run_from_the_command_center(monkeypatch, tmp_path):
         await e.signed_up()
         extra = e.discord.person("Extra")
         form = await e.discord.press(extra, e.hub, "santa:register")
-        await e.discord.submit(extra, form, "Spare Elf", "", "likes", "")
+        await e.discord.submit(extra, form, "Spare Elf", "", "ten", "likes", "")
         panel = await e.command("santa-admin")
         await e.discord.choose(e.owner, panel, ADMIN + "remove", extra)
         assert "Removed" in panel.text and e.store.person(extra.id) is None and "Signed up: **4**" in panel.text
@@ -419,7 +419,7 @@ def test_name_suggestions_stay_inside_discords_limit(monkeypatch, tmp_path):
     async def scenario(e):
         await e.open_hub()
         for n in range(40):
-            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 120, f"Alias {n}", "", "likes", "")
+            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 120, f"Alias {n}", "", "likes", "", top10="ten")
         offered = await e.discord.suggest(e.owner, "santa-remove", "member", "member")
         assert len(offered) == 25 and all(len(c["name"]) <= 100 for c in offered)
 
@@ -483,7 +483,7 @@ def test_a_reveal_that_stops_partway_says_what_is_already_visible(monkeypatch, t
     async def scenario(e):
         await e.open_hub()
         for n in range(80):
-            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 25, f"Alias {n} " + "y" * 18, "", "likes", "")
+            e.store.register(10**17 + n, f"Member {n:02d} " + "x" * 25, f"Alias {n} " + "y" * 18, "", "likes", "", top10="ten")
         e.store.shuffle()
         e.discord.room[HUB] = 1                          # the reveal is longer than one message
         panel = await e.reveal()
@@ -546,7 +546,7 @@ def test_restore_uses_the_newest_backup_that_has_sign_ups(monkeypatch, tmp_path)
         await e.santa.backup("after the reset")                      # newer, and empty
         other = db.Store(str(tmp_path / "someone-elses.db"))         # a good backup, but not one the bot sent
         for n in range(1, 8):
-            other.register(n, f"user{n}", f"Elf {n}", "", "likes", "")
+            other.register(n, f"user{n}", f"Elf {n}", "", "likes", "", top10="ten")
         e.discord.sent_to_bot(e.owner, "santa-backup-99999999-000000.db", other.snapshot())
         other.close()
         old_hub = e.discord.messages[HUB]

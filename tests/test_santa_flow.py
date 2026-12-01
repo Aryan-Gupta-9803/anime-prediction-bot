@@ -99,9 +99,12 @@ class Event:
         return await self.command("santa-start", announcements=announcements or self.discord.hub_channel,
                                   welcome=welcome or self.discord.welcome_channel, forum=forum or self.discord.forum)
 
-    async def register(self, who, alias=None, likes="romance", dislikes="horror", link=""):
+    async def register(self, who, alias=None, likes="romance", dislikes="horror", link="", top10=None):
         form = await self.discord.press(who, self.hub, "santa:register")
-        return await self.discord.submit(who, form, alias or ALIASES[who.name], link, f"{who.name[::-1]} {likes}", dislikes)
+        if top10 is None:
+            top10 = "" if link else "Ten placeholder shows"
+        return await self.discord.submit(who, form, alias or ALIASES[who.name], link, top10,
+                                         f"{who.name[::-1]} {likes}", dislikes)
 
     async def signed_up(self):
         await self.open_hub()
@@ -193,7 +196,7 @@ def test_every_form_fits_discords_limits(monkeypatch, tmp_path):
         await e.threads()
         card = e.thread(e.players[0])[-1]
         forms += [await e.discord.press(e.players[0], card, RATE), await e.discord.press(e.players[0], card, GUESS)]
-        assert [[b["type"] for b in boxes(f)] for f in forms] == [[4, 4, 4, 4], [4, 4], [3], [5]]
+        assert [[b["type"] for b in boxes(f)] for f in forms] == [[4, 4, 4, 4, 4], [4, 4], [3], [5]]
         for form in forms:
             assert len(form.modal["title"]) <= 45 and len(form.modal["components"]) <= 5
             assert all(len(c["label"]) <= 45 and len(c.get("description") or "") <= 100 for c in form.modal["components"])
@@ -258,14 +261,14 @@ def test_signing_up_is_private_and_welcomed_in_its_own_channel_with_a_tag(monkey
 
         form = await e.discord.press(alice, e.hub, "santa:register")
         assert [b.get("value") for b in boxes(form)] == [
-            "Snow Fox", "https://anilist.co/user/alice", "ecilA romance", "horror"]
+            "Snow Fox", "https://anilist.co/user/alice", None, "ecilA romance", "horror"]
         await e.discord.submit(alice, form, "Snow Leopard")
         assert e.store.person(alice.id)["codename"] == "Snow Leopard" and len(e.discord.posts) == before + 1
 
         taken = await e.register(bob, "snow leopard")
         assert "taken" in taken.text and e.store.person(bob.id) is None
         retry = await e.discord.press(bob, e.hub, "santa:register")
-        assert boxes(retry)[2]["value"] == "boB romance", "a refused form keeps what was typed"
+        assert boxes(retry)[3]["value"] == "boB romance", "a refused form keeps what was typed"
         bad = await e.register(bob, link="https://evil.example/me")
         assert "AniList" in bad.text and e.store.person(bob.id) is None
 
@@ -869,7 +872,7 @@ def test_a_big_event_stays_inside_discords_limits(monkeypatch, tmp_path):
     async def scenario(e):
         await e.open_hub()
         for n in range(80):
-            e.store.register(10**17 + n, f"Member {n} " + "x" * 25, f"Alias {n} " + "y" * 18, "", "likes", "")
+            e.store.register(10**17 + n, f"Member {n} " + "x" * 25, f"Alias {n} " + "y" * 18, "", "likes", "", top10="ten")
         before = len(e.discord.posts)
         await e.shuffle()
         pings = e.discord.posts[before:]

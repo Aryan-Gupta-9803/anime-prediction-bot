@@ -189,7 +189,7 @@ anything that can't be undone, only offers what the current stage allows, and hi
 
 | Step | Owner does | Members do |
 |---|---|---|
-| 1. Sign-ups | `/santa-start` | **Register**: alias, AniList/MAL link (optional), likes, dislikes (editable until the shuffle) |
+| 1. Sign-ups | `/santa-start` | **Register**: alias, AniList/MAL link (or, with neither, their top 10 anime), likes, dislikes (editable until the shuffle) |
 | 2. Matching | **Shuffle** (3 or more people) | **View My Match**, then **Submit Gift** (hub) or **Send Gift** (DM) |
 | 3. Watching | **Post Now** or **Set Time** | **Rate** and **Guess My Santa** in their own thread |
 | 4. Reveal | **Reveal** | See every Santa, rating, guess and the leaderboard |

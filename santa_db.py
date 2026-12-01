@@ -24,7 +24,8 @@ MAX_RATING = 10
 IST = timezone(timedelta(hours=5, minutes=30))      # posting times are typed in India time
 BAD_GUESS = "Guess someone else who has signed up for the exchange."
 BAD_LINK = ("That isn't an AniList or MyAnimeList link. Paste one like `https://anilist.co/user/yourname`, or leave "
-            "the box empty.")
+            "the box empty and list your top 10 anime.")
+NO_LIST = "No AniList or MyAnimeList? Leave the link empty and list your top 10 anime instead."
 # A Santa clicks this, so nothing but those two sites gets through: no "@", backslash or space.
 LINK = re.compile(r"(?:https?://)?(?:www\.)?(anilist\.co|myanimelist\.net)(/[A-Za-z0-9_.\-/?=&%#]+)", re.IGNORECASE)
 
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS people (
     likes TEXT NOT NULL, dislikes TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', recipient_id INTEGER UNIQUE,
     santa_guess_id INTEGER,      -- who this member thinks their Santa is
     thread_id INTEGER,           -- the watch thread made for this member
-    dm_ok INTEGER);              -- 1: the last DM arrived, 0: their DMs are closed, NULL: not tried
+    dm_ok INTEGER,               -- 1: the last DM arrived, 0: their DMs are closed, NULL: not tried
+    top10 TEXT NOT NULL DEFAULT '');    -- for someone with no anime list link
 """ + GIFTS
 # everyone, with the gift on its way to them (if any)
 ROSTER = (
@@ -113,9 +115,11 @@ def _upgrade(conn):
 
 def _add_columns(conn):
     """Adds what later versions introduced. Older code ignores these, so going back needs no repair."""
-    if "by_host" not in _columns(conn, "gifts"):
-        conn.execute("ALTER TABLE gifts ADD COLUMN by_host INTEGER NOT NULL DEFAULT 0")
-        conn.commit()
+    for table, column, kind in (("gifts", "by_host", "INTEGER NOT NULL DEFAULT 0"),
+                                ("people", "top10", "TEXT NOT NULL DEFAULT ''")):
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+    conn.commit()
 
 
 @contextlib.contextmanager
@@ -227,7 +231,7 @@ class Store:
         return self._all("SELECT * FROM people ORDER BY rowid")
 
     def register(self, user_id: int, name: str, codename: str, link: str, likes: str, dislikes: str,
-                 username: str = "") -> tuple:
+                 username: str = "", top10: str = "") -> tuple:
         """Signs someone up, or edits their entry. Returns (error or None, whether they are new)."""
         if self.phase() != SIGNUP:
             return "Sign-ups are closed: matches are already out.", False
@@ -239,6 +243,8 @@ class Store:
         link = clean_link(link)
         if link is None:
             return BAD_LINK, False
+        if not link and not top10.strip():
+            return NO_LIST, False
         if not likes.strip():
             return "Tell your Santa at least something you like.", False
         if self._one("SELECT 1 FROM people WHERE codename_key = ? AND user_id != ?", key(codename), user_id):
@@ -246,11 +252,11 @@ class Store:
         new = self.person(user_id) is None
         with self.conn:
             self.conn.execute(
-                "INSERT INTO people(user_id, name, codename, codename_key, link, likes, dislikes) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, "
+                "INSERT INTO people(user_id, name, codename, codename_key, link, top10, likes, dislikes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, "
                 "codename = excluded.codename, codename_key = excluded.codename_key, link = excluded.link, "
-                "likes = excluded.likes, dislikes = excluded.dislikes",
-                (user_id, name, codename, key(codename), link, likes.strip(), dislikes.strip()),
+                "top10 = excluded.top10, likes = excluded.likes, dislikes = excluded.dislikes",
+                (user_id, name, codename, key(codename), link, top10.strip(), likes.strip(), dislikes.strip()),
             )
         return None, new
 

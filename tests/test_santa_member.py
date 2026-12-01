@@ -1,6 +1,6 @@
 """/santa-help and /santa-status, which every member can use."""
 import santa_db as db
-from test_santa_flow import ALIASES, CONTACT, everything, run
+from test_santa_flow import ALIASES, CONTACT, boxes, everything, run, text_of
 
 TITLE = "Your Secret Santa"
 
@@ -138,7 +138,7 @@ def test_the_longest_possible_status_fits(monkeypatch, tmp_path):
     async def scenario(e):
         await e.open_hub()
         for who in e.players:
-            await e.register(who, likes="*" * 790, dislikes="_" * 800, link="anilist.co/user/" + "a_" * 80)
+            await e.register(who, likes="*" * 790, dislikes="_" * 800, link="anilist.co/user/" + "a_" * 80, top10="~" * 800)
         long_one = await e.command("santa-status", who=e.players[0])
         embed = long_one.message["embeds"][0]
         assert all(len(f["value"]) <= 1024 for f in embed["fields"])
@@ -151,6 +151,43 @@ def test_the_longest_possible_status_fits(monkeypatch, tmp_path):
         for card in (match.message["embeds"][0], e.dm_message(e.players[0])["embeds"][0]):
             assert all(len(f["value"]) <= 1024 for f in card["fields"])
             assert len(card["description"]) + sum(len(f["name"]) + len(f["value"]) for f in card["fields"]) < 6000
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_someone_with_no_list_site_shows_their_top_ten_instead(monkeypatch, tmp_path):
+    shows = "1. Mushishi\n2. [Nana](https://evil.example)"
+
+    async def scenario(e):
+        await e.open_hub()
+        for who in e.players:
+            await e.register(who, top10=shows)
+        mine = (await e.command("santa-status", who=e.players[0]))
+        assert "Your top 10 anime" in mine.text and "Mushishi" in mine.text and "No link given" not in mine.text
+        form = await e.discord.press(e.players[0], e.hub, "santa:register")
+        assert boxes(form)[2]["value"] == shows, "editing starts from what was typed"
+
+        await e.shuffle()
+        santa = e.players[0]
+        view = await e.discord.press(santa, e.hub, "santa:match")
+        for text in (view.text, text_of(e.dm_message(santa))):
+            assert "Their top 10 anime" in text and "Mushishi" in text
+            assert "Their anime list" not in text and "](" not in text, "no empty list field, no hidden links"
+        taste = await e.command("santa-gift", member=str(e.recipient_of(santa).id))
+        assert "Their top 10 anime" in taste.text and "Mushishi" in taste.text
+
+    run(monkeypatch, tmp_path, scenario)
+
+
+def test_the_sign_up_form_says_what_to_do_without_a_list_site(monkeypatch, tmp_path):
+    async def scenario(e):
+        await e.open_hub()
+        who = e.players[0]
+        refused = await e.register(who, top10="")
+        assert "top 10" in refused.text and e.store.person(who.id) is None
+        await e.register(who, link="anilist.co/user/a", top10="Monster")
+        status = await e.command("santa-status", who=who)
+        assert "Your anime list" in status.text and "Your top 10 anime" in status.text, "both are shown if both given"
 
     run(monkeypatch, tmp_path, scenario)
 

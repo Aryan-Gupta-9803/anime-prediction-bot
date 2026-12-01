@@ -288,6 +288,7 @@ def test_the_running_database_gains_the_new_column_and_keeps_everything(tmp_path
     store = db.Store(str(path))
     kept = store.gift_from(1)
     assert (kept["anime"], kept["rating"], kept["by_host"]) == ("Kept", 7, 0)
+    assert [p["top10"] for p in store.people()] == ["", "", ""] and store.person(1)["likes"] == "x"
     assert store.stand_in(3, "Host Show", "") is None and store.gift_from(2)["by_host"] == 1
     assert not store.upgraded and first_copy.read_bytes() == b"the copy from the first update", "left alone"
     assert db.inspect(old) == {"people": 3, "phase": "gifting"}
@@ -301,3 +302,6 @@ def test_the_previous_release_can_still_write_to_the_new_database(tmp_path):
     store = db.Store(str(tmp_path / "santa.db"))
     store.conn.execute("INSERT OR REPLACE INTO gifts(santa_id, anime, note, state) VALUES (1, 'x', '', 'queued')")
     assert store.gift_from(1)["by_host"] == 0, "so rolling back needs no repair"
+    store.conn.execute("INSERT INTO people(user_id, name, codename, codename_key, link, likes, dislikes) "
+                       "VALUES (1, 'a', 'A', 'a', '', 'x', '')")
+    assert store.person(1)["top10"] == ""

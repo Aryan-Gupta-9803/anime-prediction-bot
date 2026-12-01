@@ -16,7 +16,7 @@ def store(tmp_path):
 
 def join(store, count):
     for n in range(1, count + 1):
-        assert store.register(n, f"user{n}", f"Elf {n}", "", "likes", "dislikes") == (None, True)
+        assert store.register(n, f"user{n}", f"Elf {n}", "", "likes", "dislikes", top10="ten") == (None, True)
 
 
 def shuffled(store, count=4):
@@ -34,9 +34,9 @@ def post_all(store):
 
 def test_registering_again_edits_and_aliases_are_unique_and_not_your_own_name(store):
     join(store, 1)
-    assert store.register(1, "user1", "Snow Fox", "", "new", "") == (None, False)
+    assert store.register(1, "user1", "Snow Fox", "", "new", "", top10="ten") == (None, False)
     assert store.person(1)["codename"] == "Snow Fox" and len(store.people()) == 1
-    error, new = store.register(2, "user2", "  snow   FOX ", "", "x", "")
+    error, new = store.register(2, "user2", "  snow   FOX ", "", "x", "", top10="ten")
     assert "taken" in error and not new
     assert "your own name" in store.register(2, "user2", "User2", "", "x", "")[0]
     assert store.register(3, "user3", "   ", "", "x", "")[0] and store.person(3) is None
@@ -51,7 +51,7 @@ def test_registering_again_edits_and_aliases_are_unique_and_not_your_own_name(st
     ("HTTPS://MyAnimeList.net/profile/Fox", "https://myanimelist.net/profile/Fox"),
 ])
 def test_an_anime_list_link_is_kept_in_one_form(store, typed, saved):
-    assert store.register(1, "user1", "Elf", typed, "likes", "") == (None, True)
+    assert store.register(1, "user1", "Elf", typed, "likes", "", top10="ten") == (None, True)
     assert store.person(1)["link"] == saved
 
 
@@ -71,6 +71,18 @@ def test_an_anime_list_link_is_kept_in_one_form(store, typed, saved):
 def test_only_anilist_and_myanimelist_links_reach_a_santa(store, typed):
     error, new = store.register(1, "user1", "Elf", typed, "likes", "")
     assert "AniList" in error and not new and store.person(1) is None
+
+
+def test_without_a_list_link_the_top_ten_is_needed_instead(store):
+    for blank in ("", "  \n "):
+        error, new = store.register(1, "user1", "Elf", "", "likes", "", top10=blank)
+        assert "top 10" in error and not new and store.person(1) is None
+    assert store.register(1, "user1", "Elf", "", "likes", "", top10=" 1. Mushishi\n2. Nana ") == (None, True)
+    assert store.person(1)["top10"] == "1. Mushishi\n2. Nana"
+    assert store.register(2, "user2", "Fox", "anilist.co/user/fox", "likes", "") == (None, True), "a link is enough"
+    assert store.person(2)["top10"] == ""
+    assert store.register(2, "user2", "Fox", "", "likes", "", top10="Monster") == (None, False)
+    assert (store.person(2)["link"], store.person(2)["top10"]) == ("", "Monster"), "editing swaps one for the other"
 
 
 def test_shuffle_needs_three_and_makes_one_loop_with_no_self_draws(store, tmp_path):
@@ -209,7 +221,7 @@ def test_who_can_be_dmed_is_remembered(store):
     store.set_dm(99, False)
     assert [p["user_id"] for p in store.unreachable()] == [2]
     assert [p["user_id"] for p in store.unconfirmed_dms()] == [2, 3]
-    store.register(2, "user2", "Elf 2", "", "new", "")
+    store.register(2, "user2", "Elf 2", "", "new", "", top10="ten")
     assert [p["user_id"] for p in store.unreachable()] == [2], "editing a sign-up forgets nothing"
 
 
@@ -240,7 +252,7 @@ def test_restoring_brings_back_exactly_what_was_saved_and_survives_a_reopen(stor
     saved = store.snapshot()
     assert db.inspect(saved) == {"people": 4, "phase": "gifting"}
     store.reset()
-    store.register(77, "other", "Other Elf", "", "x", "")
+    store.register(77, "other", "Other Elf", "", "x", "", top10="ten")
     store.mark_backed_up()
     store.restore(saved)
     assert store.dirty(), "the restored event is backed up again"
@@ -307,7 +319,7 @@ def check_carried_over(store):
     assert (store.get("hub_channel_id"), store.get("hub_message_id"), store.get("forum_id")) == ("11", "12", "13")
     assert [p["recipient_id"] for p in store.people()] == [2, 3, 4, 5, 1]
     assert store.person(2)["santa_guess_id"] == 1 and store.person(3)["thread_id"] == 103
-    assert all(p["link"] == "" for p in store.people())
+    assert all(p["link"] == "" and p["top10"] == "" for p in store.people())
     gifts = {s: store.gift_from(s) for s in range(1, 6)}
     # the pick that was showing is kept, and waits to be posted again with the new buttons
     assert [(s, g["anime"], g["state"], g["note"]) for s, g in gifts.items() if g] == [

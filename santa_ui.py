@@ -88,7 +88,8 @@ def hub_embed(store) -> discord.Embed:
     if phase == db.SIGNUP:
         text = (
             "**Sign-ups are open!** Press **Register** and choose a secret alias: you'll sign your gift with it, so make "
-            "it a hint to who you are. Add your AniList or MyAnimeList link and what you like and dislike.\n\n"
+            "it a hint to who you are. Add your AniList or MyAnimeList link (no account? list your top 10 anime) and "
+            "what you like and dislike.\n\n"
             "Matches come after sign-ups close."
         )
     elif phase == db.GIFTING:
@@ -141,7 +142,8 @@ class HubView(_Buttons):
         person = cog.store.person(interaction.user.id)
         values = cog.drafts.get((interaction.user.id, "register"))
         if values is None:
-            values = (tuple(person[c] for c in ("codename", "link", "likes", "dislikes")) if person else ("",) * 4)
+            columns = ("codename", "link", "top10", "likes", "dislikes")
+            values = tuple(person[c] for c in columns) if person else ("",) * len(columns)
         await interaction.response.send_modal(RegisterForm(*values))
 
     @discord.ui.button(label="View My Match", emoji="🔍", style=discord.ButtonStyle.primary, custom_id="santa:match")
@@ -182,8 +184,16 @@ async def open_gift_form(interaction: discord.Interaction):
 
 # ---- a Santa's match ---------------------------------------------------------------------------------------------------
 
+def _list_fields(card: discord.Embed, whose: str, person):
+    """What someone has watched: their list link, their typed top 10, or both."""
+    if person["link"] or not person["top10"]:
+        _field(card, f"{whose} anime list", person["link"] or "No link given.")
+    if person["top10"]:
+        _field(card, f"{whose} top 10 anime", esc(person["top10"]))
+
+
 def _taste_fields(card: discord.Embed, person):
-    _field(card, "Their anime list", person["link"] or "No link given.")
+    _list_fields(card, "Their", person)
     _field(card, "Likes", esc(person["likes"]))
     _field(card, "Dislikes", esc(person["dislikes"]) or "-")
 
@@ -237,7 +247,8 @@ def help_card(store, owner: bool) -> discord.Embed:
         "🎅 Secret Santa help",
         ("How it works", [
             "1. **Register** on the hub: choose a secret alias that hints at who you are, add your AniList or "
-            "MyAnimeList link, and say what you like and dislike.",
+            "MyAnimeList link (no account? leave it empty and list your top 10 anime), and say what you like and "
+            "dislike.",
             "2. After the shuffle, **View My Match** shows who you're gifting. Use **Submit Gift** on the hub, or **Send "
             "Gift** in my DM, to send them one anime and a note if you like.",
             "3. When the watch threads open you get your own in the forum, with your gift signed by your Santa's alias. "
@@ -283,7 +294,7 @@ def status_card(store, user_id: int) -> discord.Embed:
         _field(card, "Direct messages", "⚠️ I can't DM you. The hub buttons still work; to get updates, allow direct "
                                         "messages from server members (server name → Privacy Settings).")
     if phase == db.SIGNUP:
-        _field(card, "Your anime list", me["link"] or "No link given.")
+        _list_fields(card, "Your", me)
         _field(card, "You like", esc(me["likes"]))
         _field(card, "You dislike", esc(me["dislikes"]) or "-")
         _field(card, "Next", f"Waiting for the shuffle. Until then, **Register** on the hub in <#{hub}> changes your "
@@ -364,20 +375,24 @@ async def _refuse(interaction, kind: str, typed: tuple, problem: str):
 
 
 class RegisterForm(_Form, title="Secret Santa sign-up"):
-    def __init__(self, alias: str, link: str, likes: str, dislikes: str):
+    def __init__(self, alias: str, link: str, top10: str, likes: str, dislikes: str):
         super().__init__()
         self.alias = _box(self, "Secret alias (not your username!)", _text(alias, min_length=2, max_length=32),
                           "You sign your gift with it: make it a hint to who you are")
         self.link = _box(self, "Your AniList or MyAnimeList link",
                          _text(link, max_length=200, required=False, placeholder="https://anilist.co/user/yourname"),
                          "So your Santa can see what you've watched")
+        self.top10 = _box(self, "No list link? Your top 10 anime", _text(top10, True, max_length=800, required=False),
+                          "Needed if the link above is empty. One per line")
         self.likes = _box(self, "Anime you like (genres, favourites)", _text(likes, True, max_length=800))
         self.dislikes = _box(self, "Anime you dislike or want to avoid", _text(dislikes, True, max_length=800, required=False))
 
     async def on_submit(self, interaction: discord.Interaction):
         cog, user = santa(interaction), interaction.user
-        typed = (self.alias.value, self.link.value, self.likes.value, self.dislikes.value)
-        problem, new = cog.store.register(user.id, user.display_name, *typed, username=user.name)
+        typed = (self.alias.value, self.link.value, self.top10.value, self.likes.value, self.dislikes.value)
+        alias, link, top10, likes, dislikes = typed
+        problem, new = cog.store.register(user.id, user.display_name, alias, link, likes, dislikes,
+                                          username=user.name, top10=top10)
         if problem:
             await _refuse(interaction, "register", typed, problem)
             return
