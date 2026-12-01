@@ -32,7 +32,8 @@ GIFTS = """
 CREATE TABLE IF NOT EXISTS gifts (
     santa_id INTEGER PRIMARY KEY, anime TEXT NOT NULL, note TEXT NOT NULL,
     state TEXT NOT NULL,         -- queued (waiting for the owner to post it) -> delivered (in the thread)
-    rating INTEGER);             -- 1 to 10, given by the receiver
+    rating INTEGER,              -- 1 to 10, given by the receiver
+    by_host INTEGER NOT NULL DEFAULT 0);   -- 1: the owner picked it for a Santa who hadn't; it earns no points
 """
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS people (
 # everyone, with the gift on its way to them (if any)
 ROSTER = (
     "SELECT r.user_id AS recipient_id, r.name AS recipient_name, r.thread_id, s.user_id AS santa_id, "
-    "s.codename AS alias, g.anime, g.note, g.state, g.rating FROM people s "
+    "s.codename AS alias, g.anime, g.note, g.state, g.rating, g.by_host FROM people s "
     "JOIN people r ON r.user_id = s.recipient_id LEFT JOIN gifts g ON g.santa_id = s.user_id "
 )
 
@@ -74,7 +75,7 @@ def points(rows: list) -> dict:
     """{member: points} from reveal_rows()."""
     totals = {r["santa_id"]: 0 for r in rows}
     for r in rows:
-        totals[r["santa_id"]] += r["rating"] or 0
+        totals[r["santa_id"]] += 0 if r["by_host"] else r["rating"] or 0
         if r["santa_guess_id"] == r["santa_id"]:
             totals[r["recipient_id"]] += GUESS_POINTS
     return totals
@@ -110,6 +111,13 @@ def _upgrade(conn):
         raise
 
 
+def _add_columns(conn):
+    """Adds what later versions introduced. Older code ignores these, so going back needs no repair."""
+    if "by_host" not in _columns(conn, "gifts"):
+        conn.execute("ALTER TABLE gifts ADD COLUMN by_host INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+
+
 @contextlib.contextmanager
 def _opened_backup(data: bytes):
     """A checked copy of a backup file, in this version's shape. Raises InvalidBackup for anything else."""
@@ -128,6 +136,7 @@ def _opened_backup(data: bytes):
                     raise InvalidBackup("it isn't a Secret Santa backup")
                 if "picks" in _columns(conn, "gifts"):
                     _upgrade(conn)
+                _add_columns(conn)
             except sqlite3.Error as e:
                 raise InvalidBackup("it isn't a Secret Santa backup, or it is damaged") from e
             yield conn
@@ -176,6 +185,7 @@ class Store:
                 self.conn.backup(copy)
             _upgrade(self.conn)
         self.conn.executescript(SCHEMA)
+        _add_columns(self.conn)
         self._backed_up = -1 if self.upgraded else self.conn.total_changes
 
     def close(self):
@@ -313,6 +323,8 @@ class Store:
             return "You're not part of this exchange."
         gift = self.gift_from(santa_id)
         if gift and gift["state"] == "delivered":
+            if gift["by_host"]:
+                return "The host stepped in, and that anime is already in their thread."
             return "Your gift is already in their thread."
         return None
 
@@ -321,12 +333,32 @@ class Store:
         problem = self.submit_problem(santa_id)
         if problem:
             return problem
+        return self._save_gift(santa_id, anime, note, by_host=False)
+
+    def stand_in(self, recipient_id: int, anime: str, note: str) -> "str | None":
+        """The owner's pick for someone whose Santa hasn't sent one. It can be changed until it is posted, and the
+        Santa's own gift replaces it until then."""
+        if self.phase() != GIFTING:
+            return "You can step in after the shuffle and before the reveal."
+        santa = self._one("SELECT user_id FROM people WHERE recipient_id = ?", recipient_id)
+        if santa is None:
+            return "That person isn't part of this exchange."
+        gift = self.gift_from(santa["user_id"])
+        if gift and gift["state"] == "delivered":
+            return "They already have an anime in their thread."
+        if gift and not gift["by_host"]:
+            return "Their Santa has sent one, which is waiting: press **Post Now**."
+        return self._save_gift(santa["user_id"], anime, note, by_host=True)
+
+    def _save_gift(self, santa_id: int, anime: str, note: str, by_host: bool) -> "str | None":
         anime = " ".join(anime.split())
         if not 1 <= len(anime) <= 100:
             return "Name one anime, in up to 100 characters."
         with self.conn:
-            self.conn.execute("INSERT OR REPLACE INTO gifts(santa_id, anime, note, state) VALUES (?, ?, ?, 'queued')",
-                              (santa_id, anime, note.strip()))
+            self.conn.execute(
+                "INSERT OR REPLACE INTO gifts(santa_id, anime, note, state, by_host) VALUES (?, ?, ?, 'queued', ?)",
+                (santa_id, anime, note.strip(), int(by_host)),
+            )
         return None
 
     # ---- the threads ---------------------------------------------------------------------------------------------------
@@ -350,11 +382,18 @@ class Store:
             "ORDER BY name COLLATE NOCASE"
         )
 
+    def uncovered(self) -> list:
+        """Receivers whose Santa hasn't sent anything and whom the owner hasn't covered."""
+        return self._all(
+            "SELECT r.* FROM people s JOIN people r ON r.user_id = s.recipient_id "
+            "WHERE s.user_id NOT IN (SELECT santa_id FROM gifts) ORDER BY r.name COLLATE NOCASE"
+        )
+
     def unrated(self) -> list:
-        """Receivers who have their gift and haven't rated it."""
+        """Receivers who have their Santa's gift and haven't rated it (the owner's picks carry no points)."""
         return self._all(
             "SELECT r.* FROM people s JOIN people r ON r.user_id = s.recipient_id JOIN gifts g ON g.santa_id = s.user_id "
-            "WHERE g.state = 'delivered' AND g.rating IS NULL ORDER BY r.name COLLATE NOCASE"
+            "WHERE g.state = 'delivered' AND g.rating IS NULL AND g.by_host = 0 ORDER BY r.name COLLATE NOCASE"
         )
 
     def delivered(self, recipient_id: int, thread_id: int):
@@ -395,7 +434,8 @@ class Store:
     def reveal_rows(self) -> list:
         return self._all(
             "SELECT s.user_id AS santa_id, s.name AS santa, s.codename AS alias, r.user_id AS recipient_id, "
-            "r.name AS recipient, r.thread_id, r.santa_guess_id, rg.name AS santa_guess_name, g.anime, g.state, g.rating "
+            "r.name AS recipient, r.thread_id, r.santa_guess_id, rg.name AS santa_guess_name, g.anime, g.state, g.rating, "
+            "g.by_host "
             "FROM people s JOIN people r ON r.user_id = s.recipient_id "
             "LEFT JOIN people rg ON rg.user_id = r.santa_guess_id "
             "LEFT JOIN gifts g ON g.santa_id = s.user_id ORDER BY s.name COLLATE NOCASE"

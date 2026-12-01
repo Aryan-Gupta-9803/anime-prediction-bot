@@ -166,8 +166,9 @@ def test_santa_is_added_beside_the_prediction_commands_with_its_own_database(mon
         commands = e.bot.tree.get_commands()
         names = {c.name for c in commands}
         santa = {n for n in names if n.startswith("santa-")}
-        assert santa == {"santa-start", "santa-admin", "santa-status", "santa-remove", "santa-help", "santa-restore"}
-        assert {"pick", "end-week", "reset", "help"} <= names and len(names) == 29
+        assert santa == {"santa-start", "santa-admin", "santa-status", "santa-remove", "santa-help", "santa-restore",
+                         "santa-gift"}
+        assert {"pick", "end-week", "reset", "help"} <= names and len(names) == 30
         for c in commands:
             payload = c.to_dict(e.bot.tree)
             assert len(payload["description"]) <= 100

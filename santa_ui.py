@@ -176,19 +176,30 @@ async def open_gift_form(interaction: discord.Interaction):
     values = cog.drafts.get((user_id, "gift"))
     if values is None:
         gift = cog.store.gift_from(user_id)
-        values = (gift["anime"], gift["note"]) if gift else ("", "")
+        values = (gift["anime"], gift["note"]) if gift and not gift["by_host"] else ("", "")
     await interaction.response.send_modal(GiftForm(*values, receiver=cog.store.match(user_id)["name"]))
 
 
 # ---- a Santa's match ---------------------------------------------------------------------------------------------------
 
+def _taste_fields(card: discord.Embed, person):
+    _field(card, "Their anime list", person["link"] or "No link given.")
+    _field(card, "Likes", esc(person["likes"]))
+    _field(card, "Dislikes", esc(person["dislikes"]) or "-")
+
+
+def taste_card(person) -> discord.Embed:
+    """What the owner needs to pick an anime for someone. Says nothing about their Santa or their alias."""
+    card = embed(f"Picking for {esc(person['name'])}", "Run `/santa-gift` again with an anime to give it.")
+    _taste_fields(card, person)
+    return card
+
+
 def match_card(store, santa_id: int) -> discord.Embed:
     """Everything a Santa needs: who they gift, where to check what's been watched, and how their gift stands."""
     match = store.match(santa_id)
     card = embed(f"You're gifting: {esc(match['name'])}", f"<@{match['user_id']}>. Keep it to yourself!")
-    _field(card, "Their anime list", match["link"] or "No link given.")
-    _field(card, "Likes", esc(match["likes"]))
-    _field(card, "Dislikes", esc(match["dislikes"]) or "-")
+    _taste_fields(card, match)
     _field(card, "Your gift", _santa_line(store, santa_id))
     if match["thread_id"]:
         _field(card, "Their thread", f"<#{match['thread_id']}>\n{LURK_WARNING}")
@@ -209,9 +220,13 @@ def _santa_line(store, santa_id: int) -> str:
     gift = store.gift_from(santa_id)
     if gift is None:
         return "Not sent yet. Press **Submit Gift** on the hub, or **Send Gift** in my DM."
+    rating = f"They rated it {gift['rating']}/{db.MAX_RATING}." if gift["rating"] else "Not rated yet."
+    if gift["by_host"]:
+        where = ("It's waiting to be posted; send your own before then to replace it." if gift["state"] == "queued"
+                 else f"It's in their thread, so you earn no points for it. {rating}")
+        return f"The host stepped in with **{esc(gift['anime'])}**.\n{where}"
     if gift["state"] == "queued":
         return f"**{esc(gift['anime'])}** is waiting to be posted. {when_posted(store)}"
-    rating = f"They rated it {gift['rating']}/{db.MAX_RATING}." if gift["rating"] else "Not rated yet."
     return f"**{esc(gift['anime'])}**\nIn their thread. {rating}"
 
 
@@ -235,6 +250,8 @@ def help_card(store, owner: bool) -> discord.Embed:
         ]),
         ("Good to know", [
             "- You can change your rating and your guess until the reveal. Your gift can change until it is posted.",
+            "- If a Santa goes quiet, the host may pick the anime. That pick earns no Santa points; you can still guess "
+            "your Santa.",
             f"- Santas, stay hidden: {LURK_WARNING[0].lower()}{LURK_WARNING[1:]}",
             "- Closed direct messages are fine: the hub buttons show everything. Allow DMs from server members to get "
             "updates.",
@@ -285,7 +302,10 @@ def status_card(store, user_id: int) -> discord.Embed:
         text = f"You gifted **{esc(gave['recipient'])}**."
         if gave["state"] == "delivered":
             rating = f"{gave['rating']}/{db.MAX_RATING}" if gave["rating"] else "not rated"
-            text += f"\n{esc(gave['anime'])}: {rating}"
+            if gave["by_host"]:
+                text += f"\nThe host stepped in with {esc(gave['anime'])}: {rating} (no points for you)"
+            else:
+                text += f"\n{esc(gave['anime'])}: {rating}"
         _field(card, "As a Santa", text)
         text = f"Your Santa was **{esc(got['santa'])}** ({esc(got['alias'])})."
         if got["santa_guess_name"] is not None:
@@ -307,7 +327,10 @@ def _thread_line(store, me) -> str:
     else:
         rating = (f"You rated it **{item['rating']}/{db.MAX_RATING}**." if item["rating"]
                   else "Not rated yet: **Rate** is there.")
-        state = f"**{esc(item['anime'])}** from **{esc(item['alias'])}**. {rating}"
+        sender = f"**{esc(item['alias'])}**"
+        if item["by_host"]:
+            sender = f"the host, standing in for {sender}"
+        state = f"**{esc(item['anime'])}** from {sender}. {rating}"
     lines = [f"<#{me['thread_id']}>", state]
     if guess := store.person(me["santa_guess_id"]):
         lines.append(f"Your Santa guess: **{esc(guess['name'])}**")
@@ -395,12 +418,14 @@ class GiftForm(_Form, title="Wrap your gift"):
 
 
 class RateForm(_Form, title="Rate your gift"):
-    def __init__(self, chosen: "int | None"):
+    def __init__(self, chosen: "int | None", by_host: bool):
         super().__init__()
+        about = ("The host picked this one, so it earns no points" if by_host
+                 else "Your Santa earns this many points. You can change it until the reveal")
         self.rating = _box(self, "Your rating", discord.ui.Select(placeholder="Pick a score", options=[
             discord.SelectOption(label=f"{n}/{db.MAX_RATING}", value=str(n), default=n == chosen)
             for n in range(1, db.MAX_RATING + 1)
-        ]), "Your Santa earns this many points. You can change it until the reveal")
+        ]), about)
 
     async def on_submit(self, interaction: discord.Interaction):
         store, user_id = santa(interaction).store, interaction.user.id
@@ -446,8 +471,9 @@ def opening_text(recipient_id: int) -> str:
             f"-# Santas: {LURK_WARNING[0].lower()}{LURK_WARNING[1:]}")
 
 
-def gift_text(recipient_id: int) -> str:
-    return f"<@{recipient_id}>, your Santa's gift is here!"
+def gift_text(recipient_id: int, by_host: bool) -> str:
+    what = "a gift from the host" if by_host else "your Santa's gift"
+    return f"<@{recipient_id}>, {what} is here!"
 
 
 def gift_card(item):
@@ -462,7 +488,11 @@ def gift_card(item):
     view = discord.ui.View(timeout=None)
     view.add_item(RateButton(item["recipient_id"]))
     view.add_item(GuessButton(item["recipient_id"]))
-    return embed(f"🎄 A gift from {esc(item['alias'])}", "\n".join(lines)), view
+    title = f"🎄 A gift from {esc(item['alias'])}"
+    if item["by_host"]:                      # the alias stays: it's still the hint for guessing their Santa
+        title = "🎄 A gift from the host"
+        lines.insert(0, f"Standing in for your Santa, **{esc(item['alias'])}**.\n")
+    return embed(title, "\n".join(lines)), view
 
 
 async def _receiver_may(interaction: discord.Interaction, recipient_id: int):
@@ -498,7 +528,7 @@ class RateButton(discord.ui.DynamicItem[discord.ui.Button], template=r"santa:rat
         if gift is None:
             await say(interaction, OUT_OF_DATE)
             return
-        await interaction.response.send_modal(RateForm(gift["rating"]))
+        await interaction.response.send_modal(RateForm(gift["rating"], gift["by_host"]))
 
 
 class GuessButton(discord.ui.DynamicItem[discord.ui.Button], template=r"santa:guess:(?P<recipient>\d+)"):

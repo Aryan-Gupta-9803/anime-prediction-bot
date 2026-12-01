@@ -1,7 +1,8 @@
 """Secret Santa: the organiser's commands, the watch threads, direct messages and backups. Members use the hub and the
 threads (santa_ui.py); the owner's command center is santa_admin.py.
 
-Only the bot's owner can start an event, remove someone, restore a backup or use the command center; /santa-help and
+Only the bot's owner can start an event, remove someone, restore a backup, step in for a quiet Santa or use the command
+center; /santa-help and
 /santa-status are for everyone. Nothing is posted in the forum unless the owner triggers it, now or at a time they set.
 No channel post or answer to the owner shows who is gifting whom, or anyone's alias, before the reveal.
 """
@@ -50,6 +51,14 @@ def couldnt_dm(people: list) -> str:
     return f"\nCouldn't DM: {names(people)}." if people else ""
 
 
+def gift_notice(item) -> str:
+    """The DM a Santa gets when an anime for their match is posted. `item` is its roster() row, thread included."""
+    name, thread = esc(item["recipient_name"]), f"<#{item['thread_id']}>"
+    if item["by_host"]:
+        return f"📮 The host stepped in and posted an anime for **{name}**: {thread}. You don't need to send one."
+    return f"📮 Your gift is up in **{name}**'s thread: {thread}\n{santa_ui.LURK_WARNING}"
+
+
 def reveal_entries(rows: list) -> list:
     """The master list, one block of text per Santa, then the leaderboard."""
     entries = []
@@ -60,7 +69,8 @@ def reveal_entries(rows: list) -> list:
             entry += "\nNo gift was posted."
         else:
             rating = f"⭐ {r['rating']}/{db.MAX_RATING}" if r["rating"] else "not rated"
-            entry += f"\n{esc(r['anime'])} · {rating}"
+            picked = "Host's pick: " if r["by_host"] else ""
+            entry += f"\n{picked}{esc(r['anime'])} · {rating}"
         if r["santa_guess_name"] is not None:
             right = r["santa_guess_id"] == r["santa_id"]
             entry += f"\n{recipient} guessed {esc(r['santa_guess_name'])} {'✅' if right else '❌'}"
@@ -210,7 +220,7 @@ class Santa(commands.Cog):
             self.store.delivered(recipient, made.thread.id)
             return made.thread.id, True, True
         if item["state"] == "queued":
-            await thread.send(santa_ui.gift_text(recipient), **message)
+            await thread.send(santa_ui.gift_text(recipient, item["by_host"]), **message)
             self.store.delivered(recipient, thread.id)
         if thread.name != name:                          # threads from the first version carried an alias in the name
             try:
@@ -249,8 +259,7 @@ class Santa(commands.Cog):
                 if item["state"] == "queued":
                     posted += 1
                     messages.append((self.store.person(item["santa_id"]),
-                                     f"📮 Your gift is up in **{esc(item['recipient_name'])}**'s thread: "
-                                     f"<#{thread_id}>\n{santa_ui.LURK_WARNING}"))
+                                     gift_notice(dict(item, thread_id=thread_id))))
             if not (waiting or made or problem):
                 result = "Nothing was waiting to be posted."
             else:
@@ -286,8 +295,46 @@ class Santa(commands.Cog):
         missing = self.store.missing()
         if missing:
             question = (f"These Santas haven't sent a gift yet: {names(missing)}.\n{question} Their receivers get a "
-                        "\"on its way\" post; the gifts go in when you post again.")
+                        "\"on its way\" post (or step in first with `/santa-gift`); gifts go in when you post again.")
         return question
+
+    async def stand_in(self, recipient_id: int, anime: str, note: str) -> str:
+        """The owner gives someone an anime because their Santa hasn't. Once the threads are open it goes into theirs at
+        once; before that it waits for the posting like any gift."""
+        async with self.releasing:
+            problem = self.store.stand_in(recipient_id, anime, note)
+            if problem:
+                return problem
+            item = self.store.incoming(recipient_id)
+            name = esc(item["recipient_name"])
+            if not self.store.opened():
+                return f"Saved for **{name}**. It goes out with everyone's when you press **Post Now**."
+            forum = self._channel("forum_id")
+            if not isinstance(forum, discord.ForumChannel):
+                return f"Saved for **{name}**, but I can't find the forum. Run `/santa-start`, then press **Post Now**."
+            try:
+                thread_id, _, _ = await self._deliver(forum, item)
+            except SEND_ERRORS as e:
+                log.warning("Couldn't post the owner's Secret Santa pick: %s", e)
+                return clip(f"Saved for **{name}**, but I couldn't post it: {e}. Press **Post Now** to try again.", 1900)
+        await self.dm(item["santa_id"], gift_notice(dict(item, thread_id=thread_id)))
+        await self.backup("host stepped in")
+        return f"Posted in **{name}**'s thread: <#{thread_id}>"
+
+    def uncovered_list(self) -> str:
+        """Who still has no anime, for the owner. Receivers only: it never pairs them with a Santa."""
+        if self.store.phase() != db.GIFTING:
+            return "You can step in after the shuffle and before the reveal."
+        listed = lambda rows, key, room: clip(", ".join(esc(r[key]) for r in rows), room)      # noqa: E731
+        uncovered, ready = self.store.uncovered(), self.store.ready()
+        text = (f"**No anime yet ({len(uncovered)}):** {listed(uncovered, 'name', 1000)}" if uncovered
+                else "**Everyone has an anime** from their Santa or from you.")
+        if ready:
+            text += f"\n**Sent, waiting for Post Now ({len(ready)}):** {listed(ready, 'recipient_name', 600)}"
+        if uncovered:
+            text += ("\n\nGive one with `/santa-gift member: anime:`. Choose only a member to see their anime list and "
+                     "tastes.")
+        return text
 
     async def set_time(self, text: str) -> str:
         """Sets or cancels the posting time. Returns what happened."""
@@ -424,13 +471,16 @@ class Santa(commands.Cog):
             lines.append(f"Can't DM: {names(unreachable)}")
         if store.phase() == db.GIFTING:
             roster, missing = store.roster(), store.missing()
-            posted = [r for r in roster if r["state"] == "delivered"]
-            lines.append(f"Santas who have sent a gift: **{len(people) - len(missing)} of {len(people)}**")
+            posted = [r for r in roster if r["state"] == "delivered" and not r["by_host"]]
+            hosted = sum(bool(r["by_host"]) for r in roster)
+            lines.append(f"Santas who have sent a gift: **{len(people) - len(missing) - hosted} of {len(people)}**")
+            if hosted:
+                lines.append(f"Picked by you: **{hosted}**")
             lines.append(f"Waiting to be posted: **{len(store.ready())}**")
             lines.append(f"Threads open: **{sum(bool(r['thread_id']) for r in roster)} of {len(roster)}**")
             lines.append(f"Rated: **{sum(bool(r['rating']) for r in posted)} of {len(posted)}** posted gifts")
             if missing:
-                lines.append(f"No gift yet from: {names(missing)}")
+                lines.append(f"No gift yet from: {names(missing)} (step in with `/santa-gift`)")
             lines.append(santa_ui.when_posted(store) if store.get("deliver_at") else "No posting time set.")
         welcome = store.get("welcome_id") or store.get("hub_channel_id")
         lines.append(f"Announcements: <#{store.get('hub_channel_id')}> · Welcome: <#{welcome}> · "
@@ -491,7 +541,7 @@ class Santa(commands.Cog):
         return f"Checked {len(unconfirmed)}: reached {len(unconfirmed) - len(unreached)}." + couldnt_dm(unreached)
 
     def do_remove(self, user_id) -> str:
-        person = next((p for p in self.store.people() if str(p["user_id"]) == str(user_id)), None)
+        person = self._signed_up(user_id)
         if person is None:
             return "Nothing changed: choose a suggestion for someone who is signed up."
         if not self.store.remove(person["user_id"]):
@@ -540,6 +590,9 @@ class Santa(commands.Cog):
         question = ("This posts **every match** and the leaderboard in the announcements channel, tells the threads, and "
                     "ends the event. It can't be undone.")
         unrated, unposted = self.store.unrated(), len(self.store.ready())
+        uncovered = len(self.store.uncovered())
+        if uncovered:
+            question += f"\nStill without an anime: {uncovered}. Cancel and use `/santa-gift` to give them one."
         if unrated:
             question += f"\nThese haven't rated their gift (their Santa scores nothing): {names(unrated)}."
         if unposted:
@@ -665,6 +718,35 @@ class Santa(commands.Cog):
     async def admin(self, interaction: discord.Interaction):
         await reply(interaction, **santa_admin.panel(self))
 
+    @app_commands.command(name="santa-gift", description="Secret Santa: see who has no anime, and step in for their Santa")
+    @app_commands.describe(member="Who it's for. Leave everything empty to see who still has none",
+                           anime="The anime you're giving them. Leave empty to see their list and tastes",
+                           note="A note shown with it (optional)")
+    async def stand_in_command(self, interaction: discord.Interaction, member: str = None,
+                               anime: app_commands.Range[str, 1, 100] = None,
+                               note: app_commands.Range[str, 0, 500] = ""):
+        if self.store.phase() != db.GIFTING or (member is None and anime is None):
+            await reply(interaction, self.uncovered_list())
+            return
+        if member is None:
+            await reply(interaction, "Choose who it's for in `member`.")
+            return
+        person = self._signed_up(member)
+        if person is None:
+            await reply(interaction, "Choose a suggestion for someone who is signed up.")
+        elif anime is None:
+            await reply(interaction, embed=santa_ui.taste_card(person))
+        else:
+            await interaction.response.defer(ephemeral=True)          # posting can take a moment
+            await reply(interaction, await self.stand_in(person["user_id"], anime, note))
+
+    @stand_in_command.autocomplete("member")
+    async def _without_a_santa_gift(self, interaction: discord.Interaction, typed: str):
+        if self.store.phase() != db.GIFTING:
+            return []
+        waiting_hosted = [self.store.person(r["recipient_id"]) for r in self.store.ready() if r["by_host"]]
+        return await self._suggest(interaction, typed, self.store.uncovered() + waiting_hosted)
+
     @app_commands.command(name="santa-help", description="Secret Santa: how it works and what you can do")
     async def santa_help(self, interaction: discord.Interaction):
         await reply(interaction, embed=santa_ui.help_card(self.store, await self.bot.is_owner(interaction.user)))
@@ -680,11 +762,18 @@ class Santa(commands.Cog):
 
     @remove.autocomplete("member")
     async def _signed_up_names(self, interaction: discord.Interaction, typed: str):
+        return await self._suggest(interaction, typed, self.store.people())
+
+    async def _suggest(self, interaction: discord.Interaction, typed: str, people: list) -> list:
         if not await self.bot.is_owner(interaction.user):        # suggestions skip the check the command itself gets
             return []
         needle = db.key(typed)
-        matches = [p for p in self.store.people() if needle in db.key(p["name"])]
+        matches = [p for p in people if needle in db.key(p["name"])]
         return [app_commands.Choice(name=p["name"][:100], value=str(p["user_id"])) for p in matches[:25]]
+
+    def _signed_up(self, user_id: str):
+        """The sign-up for a suggestion's value, or None for anything typed by hand."""
+        return next((p for p in self.store.people() if str(p["user_id"]) == str(user_id)), None)
 
 
 async def setup(bot: commands.Bot):
