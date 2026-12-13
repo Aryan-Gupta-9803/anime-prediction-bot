@@ -178,7 +178,8 @@ async def open_gift_form(interaction: discord.Interaction):
     values = cog.drafts.get((user_id, "gift"))
     if values is None:
         gift = cog.store.gift_from(user_id)
-        values = (gift["anime"], gift["note"]) if gift and not gift["by_host"] else ("", "")
+        seen = gift and gift["reroll"] and gift["state"] == "delivered"
+        values = (gift["anime"], gift["note"]) if gift and not gift["by_host"] and not seen else ("", "")
     await interaction.response.send_modal(GiftForm(*values, receiver=cog.store.match(user_id)["name"]))
 
 
@@ -231,6 +232,9 @@ def _santa_line(store, santa_id: int) -> str:
     if gift is None:
         return "Not sent yet. Press **Submit Gift** on the hub, or **Send Gift** in my DM."
     rating = f"They rated it {gift['rating']}/{db.MAX_RATING}." if gift["rating"] else "Not rated yet."
+    if gift["reroll"] and gift["state"] == "delivered":
+        return (f"They've already seen **{esc(gift['anime'])}**. Press **Submit Gift** on the hub, or **Send Gift** in my "
+                "DM, to send a different one.")
     if gift["by_host"]:
         where = ("It's waiting to be posted; send your own before then to replace it." if gift["state"] == "queued"
                  else f"It's in their thread, so you earn no points for it. {rating}")
@@ -429,7 +433,15 @@ class GiftForm(_Form, title="Wrap your gift"):
             await _refuse(interaction, "gift", typed, problem)
             return
         cog.drafts.pop((user_id, "gift"), None)
-        await say(interaction, f"Wrapped! {when_posted(cog.store)}\nYou can change it until it's posted.")
+        if not cog.store.gift_from(user_id)["reroll"]:
+            await say(interaction, f"Wrapped! {when_posted(cog.store)}\nYou can change it until it's posted.")
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)          # posting can take a moment
+        thread_id = await cog.post_replacement(cog.store.match(user_id)["user_id"])
+        if thread_id:
+            await say(interaction, f"Sent! The new one is in their thread: <#{thread_id}>\n{LURK_WARNING}")
+        else:
+            await say(interaction, "Saved, but I couldn't post it just now. It goes out when the host presses Post Now.")
 
 
 class RateForm(_Form, title="Rate your gift"):
@@ -486,9 +498,10 @@ def opening_text(recipient_id: int) -> str:
             f"-# Santas: {LURK_WARNING[0].lower()}{LURK_WARNING[1:]}")
 
 
-def gift_text(recipient_id: int, by_host: bool) -> str:
+def gift_text(recipient_id: int, by_host: bool, replaces: bool) -> str:
     what = "a gift from the host" if by_host else "your Santa's gift"
-    return f"<@{recipient_id}>, {what} is here!"
+    text = f"<@{recipient_id}>, {what} is here!"
+    return text + " It replaces the one you'd already seen." if replaces else text
 
 
 def gift_card(item):

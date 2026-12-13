@@ -220,7 +220,7 @@ class Santa(commands.Cog):
             self.store.delivered(recipient, made.thread.id)
             return made.thread.id, True, True
         if item["state"] == "queued":
-            await thread.send(santa_ui.gift_text(recipient, item["by_host"]), **message)
+            await thread.send(santa_ui.gift_text(recipient, item["by_host"], item["reroll"]), **message)
             self.store.delivered(recipient, thread.id)
         if thread.name != name:                          # threads from the first version carried an alias in the name
             try:
@@ -321,6 +321,37 @@ class Santa(commands.Cog):
         await self.backup("host stepped in")
         return f"Posted in **{name}**'s thread: <#{thread_id}>"
 
+    async def ask_for_another(self, recipient_id: int) -> str:
+        """The owner asks a Santa for a different anime, because their match has already seen this one."""
+        problem = self.store.reroll(recipient_id)
+        if problem:
+            return problem
+        item = self.store.incoming(recipient_id)
+        name = esc(item["recipient_name"])
+        reached = await self.dm(item["santa_id"],
+                                f"🔁 **{name}** has already seen **{esc(item['anime'])}**. Please send them a different "
+                                "anime as soon as you can: press **Send Gift** below.")
+        await self.backup("reroll")
+        if not reached:
+            return (f"Couldn't DM **{name}**'s Santa (closed DMs?). **Submit Gift** on the hub works for them, or pick "
+                    "one yourself with `/santa-gift`.")
+        return f"Asked **{name}**'s Santa for a new anime. It goes into their thread as soon as they send it."
+
+    async def post_replacement(self, recipient_id: int) -> "int | None":
+        """Posts a rerolled gift without waiting for Post Now. Returns the thread id, or None if it is still waiting."""
+        async with self.releasing:
+            item, thread_id = self.store.incoming(recipient_id), None
+            forum = self._channel("forum_id")
+            if isinstance(forum, discord.ForumChannel):
+                try:
+                    thread_id, _, _ = await self._deliver(forum, item)
+                except SEND_ERRORS as e:
+                    log.warning("Couldn't post a rerolled Secret Santa gift: %s", e)
+        name = item["recipient_name"]
+        await self.backup(f"{name}'s new anime is in their thread" if thread_id
+                          else f"couldn't post {name}'s new anime, press Post Now")
+        return thread_id
+
     def uncovered_list(self) -> str:
         """Who still has no anime, for the owner. Receivers only: it never pairs them with a Santa."""
         if self.store.phase() != db.GIFTING:
@@ -329,6 +360,10 @@ class Santa(commands.Cog):
         uncovered, ready = self.store.uncovered(), self.store.ready()
         text = (f"**No anime yet ({len(uncovered)}):** {listed(uncovered, 'name', 1000)}" if uncovered
                 else "**Everyone has an anime** from their Santa or from you.")
+        rerolling = self.store.rerolling()
+        if rerolling:
+            text += (f"\n**Already seen theirs, new one not sent ({len(rerolling)}):** "
+                     f"{listed(rerolling, 'recipient_name', 600)}")
         if ready:
             text += f"\n**Sent, waiting for Post Now ({len(ready)}):** {listed(ready, 'recipient_name', 600)}"
         if uncovered:
@@ -745,7 +780,25 @@ class Santa(commands.Cog):
         if self.store.phase() != db.GIFTING:
             return []
         waiting_hosted = [self.store.person(r["recipient_id"]) for r in self.store.ready() if r["by_host"]]
-        return await self._suggest(interaction, typed, self.store.uncovered() + waiting_hosted)
+        seen = [self.store.person(r["recipient_id"]) for r in self.store.rerolling()]
+        return await self._suggest(interaction, typed, self.store.uncovered() + waiting_hosted + seen)
+
+    @app_commands.command(name="santa-reroll", description="Secret Santa: they've seen their anime, ask their Santa for another")
+    @app_commands.describe(member="Who has already seen theirs")
+    async def reroll_command(self, interaction: discord.Interaction, member: str):
+        person = self._signed_up(member)
+        if person is None:
+            await reply(interaction, "Choose a suggestion for someone who is signed up.")
+            return
+        await interaction.response.defer(ephemeral=True)          # the DM can take a moment
+        await reply(interaction, await self.ask_for_another(person["user_id"]))
+
+    @reroll_command.autocomplete("member")
+    async def _with_a_posted_gift(self, interaction: discord.Interaction, typed: str):
+        if self.store.phase() != db.GIFTING:
+            return []
+        posted = [self.store.person(r["recipient_id"]) for r in self.store.roster() if r["state"] == "delivered"]
+        return await self._suggest(interaction, typed, posted)
 
     @app_commands.command(name="santa-help", description="Secret Santa: how it works and what you can do")
     async def santa_help(self, interaction: discord.Interaction):

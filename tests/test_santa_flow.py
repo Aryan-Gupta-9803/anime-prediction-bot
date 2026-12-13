@@ -170,8 +170,8 @@ def test_santa_is_added_beside_the_prediction_commands_with_its_own_database(mon
         names = {c.name for c in commands}
         santa = {n for n in names if n.startswith("santa-")}
         assert santa == {"santa-start", "santa-admin", "santa-status", "santa-remove", "santa-help", "santa-restore",
-                         "santa-gift"}
-        assert {"pick", "end-week", "reset", "help"} <= names and len(names) == 30
+                         "santa-gift", "santa-reroll"}
+        assert {"pick", "end-week", "reset", "help"} <= names and len(names) == 31
         for c in commands:
             payload = c.to_dict(e.bot.tree)
             assert len(payload["description"]) <= 100
@@ -224,7 +224,8 @@ def test_only_the_owner_can_run_santa_commands_even_hosts_cannot(monkeypatch, tm
             start = {"announcements": e.discord.test_channel, "welcome": e.discord.test_channel,
                      "forum": e.discord.test_forum}
             for command, options in (("santa-start", start), ("santa-admin", {}), ("santa-restore", {}),
-                                     ("santa-remove", {"member": str(e.players[1].id)})):
+                                     ("santa-remove", {"member": str(e.players[1].id)}),
+                                     ("santa-reroll", {"member": str(e.players[1].id)})):
                 refused = await e.command(command, who=who, **options)
                 assert "Only the bot's owner" in refused.text and refused.ephemeral, (who.name, command)
         assert len(e.discord.posts) == before and e.store.phase() == db.SIGNUP

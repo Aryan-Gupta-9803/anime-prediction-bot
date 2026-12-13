@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS gifts (
     santa_id INTEGER PRIMARY KEY, anime TEXT NOT NULL, note TEXT NOT NULL,
     state TEXT NOT NULL,         -- queued (waiting for the owner to post it) -> delivered (in the thread)
     rating INTEGER,              -- 1 to 10, given by the receiver
-    by_host INTEGER NOT NULL DEFAULT 0);   -- 1: the owner picked it for a Santa who hadn't; it earns no points
+    by_host INTEGER NOT NULL DEFAULT 0,    -- 1: the owner picked it for a Santa who hadn't; it earns no points
+    reroll INTEGER NOT NULL DEFAULT 0);    -- 1: they've seen it; stays until the replacement is in the thread
 """
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -50,7 +51,7 @@ CREATE TABLE IF NOT EXISTS people (
 # everyone, with the gift on its way to them (if any)
 ROSTER = (
     "SELECT r.user_id AS recipient_id, r.name AS recipient_name, r.thread_id, s.user_id AS santa_id, "
-    "s.codename AS alias, g.anime, g.note, g.state, g.rating, g.by_host FROM people s "
+    "s.codename AS alias, g.anime, g.note, g.state, g.rating, g.by_host, g.reroll FROM people s "
     "JOIN people r ON r.user_id = s.recipient_id LEFT JOIN gifts g ON g.santa_id = s.user_id "
 )
 
@@ -116,6 +117,7 @@ def _upgrade(conn):
 def _add_columns(conn):
     """Adds what later versions introduced. Older code ignores these, so going back needs no repair."""
     for table, column, kind in (("gifts", "by_host", "INTEGER NOT NULL DEFAULT 0"),
+                                ("gifts", "reroll", "INTEGER NOT NULL DEFAULT 0"),
                                 ("people", "top10", "TEXT NOT NULL DEFAULT ''")):
         if column not in _columns(conn, table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -328,7 +330,7 @@ class Store:
         if self.match(santa_id) is None:
             return "You're not part of this exchange."
         gift = self.gift_from(santa_id)
-        if gift and gift["state"] == "delivered":
+        if gift and gift["state"] == "delivered" and not gift["reroll"]:
             if gift["by_host"]:
                 return "The host stepped in, and that anime is already in their thread."
             return "Your gift is already in their thread."
@@ -350,9 +352,9 @@ class Store:
         if santa is None:
             return "That person isn't part of this exchange."
         gift = self.gift_from(santa["user_id"])
-        if gift and gift["state"] == "delivered":
+        if gift and gift["state"] == "delivered" and not gift["reroll"]:
             return "They already have an anime in their thread."
-        if gift and not gift["by_host"]:
+        if gift and gift["state"] == "queued" and not gift["by_host"]:
             return "Their Santa has sent one, which is waiting: press **Post Now**."
         return self._save_gift(santa["user_id"], anime, note, by_host=True)
 
@@ -360,12 +362,35 @@ class Store:
         anime = " ".join(anime.split())
         if not 1 <= len(anime) <= 100:
             return "Name one anime, in up to 100 characters."
+        old = self.gift_from(santa_id)
+        reroll = bool(old and old["reroll"])
+        if reroll and old["state"] == "delivered" and key(anime) == key(old["anime"]):
+            return "They've already seen that one. Pick a different anime."
         with self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO gifts(santa_id, anime, note, state, by_host) VALUES (?, ?, ?, 'queued', ?)",
-                (santa_id, anime, note.strip(), int(by_host)),
+                "INSERT OR REPLACE INTO gifts(santa_id, anime, note, state, by_host, reroll) "
+                "VALUES (?, ?, ?, 'queued', ?, ?)",
+                (santa_id, anime, note.strip(), int(by_host), int(reroll)),
             )
         return None
+
+    def reroll(self, recipient_id: int) -> "str | None":
+        """They've already seen the anime in their thread: lets a different one be sent in its place."""
+        # shortcut: no undo; a Santa who ignores it leaves the old post and rating as they were.
+        if self.phase() != GIFTING:
+            return "You can reroll after the shuffle and before the reveal."
+        item = self.incoming(recipient_id)
+        if item is None or item["state"] != "delivered":
+            if item and item["reroll"]:
+                return "A new one is already waiting: press **Post Now**."
+            return "There's nothing to reroll: no anime is in their thread yet."
+        with self.conn:
+            self.conn.execute("UPDATE gifts SET reroll = 1 WHERE santa_id = ?", (item["santa_id"],))
+        return None
+
+    def rerolling(self) -> list:
+        """Roster rows where a replacement has been asked for and not sent yet."""
+        return [row for row in self.roster() if row["reroll"] and row["state"] == "delivered"]
 
     # ---- the threads ---------------------------------------------------------------------------------------------------
 
@@ -399,7 +424,8 @@ class Store:
         """Receivers who have their Santa's gift and haven't rated it (the owner's picks carry no points)."""
         return self._all(
             "SELECT r.* FROM people s JOIN people r ON r.user_id = s.recipient_id JOIN gifts g ON g.santa_id = s.user_id "
-            "WHERE g.state = 'delivered' AND g.rating IS NULL AND g.by_host = 0 ORDER BY r.name COLLATE NOCASE"
+            "WHERE g.state = 'delivered' AND g.rating IS NULL AND g.by_host = 0 AND g.reroll = 0 "
+            "ORDER BY r.name COLLATE NOCASE"
         )
 
     def delivered(self, recipient_id: int, thread_id: int):
@@ -407,7 +433,7 @@ class Store:
         with self.conn:
             self.conn.execute("UPDATE people SET thread_id = ? WHERE user_id = ?", (thread_id, recipient_id))
             self.conn.execute(
-                "UPDATE gifts SET state = 'delivered' WHERE santa_id IN "
+                "UPDATE gifts SET state = 'delivered', reroll = 0 WHERE state = 'queued' AND santa_id IN "
                 "(SELECT user_id FROM people WHERE recipient_id = ?)", (recipient_id,)
             )
 

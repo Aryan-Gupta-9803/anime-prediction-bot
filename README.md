@@ -53,7 +53,7 @@ setup checklist (including backup status), the lifecycle, a command list and how
 | `/export` | host | Get everything as an Excel file (private to you) |
 | `/reset` | host | Back up, then clear the season for a new one (asks to confirm) |
 | `/santa-help` `/santa-status` | anyone | Secret Santa: the guide, and your own progress (private) |
-| `/santa-start announcements welcome forum` `/santa-admin` `/santa-gift [member] [anime] [note]` `/santa-remove member` `/santa-restore [file]` | owner | Secret Santa (below) |
+| `/santa-start announcements welcome forum` `/santa-admin` `/santa-gift [member] [anime] [note]` `/santa-reroll member` `/santa-remove member` `/santa-restore [file]` | owner | Secret Santa (below) |
 
 "Host" means anyone with the Manage Server permission or the role named by `ADMIN_ROLE_NAME` (default `Event Host`).
 
@@ -170,6 +170,10 @@ Choose a `member` to see their list link and tastes, then add an `anime` (and a 
 open it is posted at once; before that it goes out with everyone's. The post says the host is standing in and still shows
 the Santa's alias, so the receiver can guess them for 5 points. The host's pick earns the Santa nothing. Until it is
 posted you can change it, and the Santa's own gift replaces it; a gift a Santa has already sent can't be overridden.
+
+**Already seen it:** `/santa-reroll member:` (the member is the receiver) DMs their Santa to send a different anime.
+What the Santa sends goes into the receiver's thread at once and clears the old rating, so the new one is rated and
+scored instead. Until then the old post stays, `/santa-gift` lists them, and you can give one yourself. The old anime is refused.
 
 **For everyone** (answers are private): `/santa-help` explains the event, and `/santa-status` shows your own sign-up,
 who you're gifting, your gift and your thread. Before the reveal it never says who your Santa is, or whether they have
@@ -296,7 +300,7 @@ python bot.py
 ```
 `.env` needs `DISCORD_TOKEN`, `GUILD_ID` (the bot only works in that one server) and `BACKUP_CHANNEL_ID`.
 `DATA_DIR` (default `./data`) is where the database file lives; `BACKUP_EVERY_DAYS` (default 7) sets the weekly safety net. The bot logs what it did at startup, e.g.
-`Fresh install with no backups yet: starting empty` or `Synced 30 slash commands to the server`.
+`Fresh install with no backups yet: starting empty` or `Synced 31 slash commands to the server`.
 
 ### 3. First-run checklist (in a test server or channel)
 1. `/setup`, then `/help-admin`: everything under Setup status should read `[ok]` except the anime list.
